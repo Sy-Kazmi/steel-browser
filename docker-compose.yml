@@ -1,12 +1,18 @@
 services:
   api:
-    image: ghcr.io/steel-dev/steel-browser-api:latest
+    # Built from this fork so its additions (the CAPTCHA solver) are included.
+    build:
+      context: .
+      dockerfile: ./api/Dockerfile
+    image: steel-browser-api:fork
     shm_size: 2GB
     mem_limit: 8g
     memswap_limit: 8g
-    ports:
-      - "3000:3000"
-      - "9223:9223"
+    # No published ports: the API and CDP are only reachable through the gateway,
+    # which checks STEEL_API_KEY.
+    expose:
+      - "3000"
+      - "9223"
     volumes:
       - logs:/data/logs
       - exports:/tmp/steel-browser-exports
@@ -15,6 +21,11 @@ services:
       - CDP_DOMAIN=${CDP_DOMAIN:-localhost:9223}
       - LOG_STORAGE_ENABLED=false
       - LOG_STORAGE_PATH=/data/logs/browser-logs.duckdb
+      # CAPTCHA solver with a self-hosted vision model (see docs/captcha-solver.md)
+      - CAPTCHA_SOLVER_ENABLED=${CAPTCHA_SOLVER_ENABLED:-false}
+      - CAPTCHA_VLM_URL=${CAPTCHA_VLM_URL:-http://ollama:11434/v1}
+      - CAPTCHA_VLM_MODEL=${CAPTCHA_VLM_MODEL:-qwen2.5vl:7b}
+      - CAPTCHA_VLM_API_KEY=${CAPTCHA_VLM_API_KEY:-}
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:3000/v1/health"]
       interval: 10s
@@ -24,15 +35,57 @@ services:
 
   ui:
     image: ghcr.io/steel-dev/steel-browser-ui:latest
-    ports:
-      - "5173:80"
+    expose:
+      - "80"
     environment:
       - API_URL=${API_URL:-http://api:3000}
     depends_on:
       api:
         condition: service_healthy
 
+  gateway:
+    image: nginx:1.27-alpine
+    ports:
+      - "3000:3000" # API, key required
+      - "9223:9223" # CDP / browser control, key required
+      - "5173:5173" # UI, key required (first visit: /?apiKey=<key>)
+    environment:
+      - STEEL_API_KEY=${STEEL_API_KEY:?Set STEEL_API_KEY in .env (openssl rand -hex 32)}
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/auth.conf.template:/etc/nginx/auth.conf.template:ro
+      - ./nginx/entrypoint.sh:/steel-entrypoint.sh:ro
+    entrypoint: ["/bin/sh", "/steel-entrypoint.sh"]
+    depends_on:
+      api:
+        condition: service_healthy
+      ui:
+        condition: service_started
+    restart: unless-stopped
+
+  # Optional local vision model for the CAPTCHA solver:
+  #   docker compose --profile captcha up -d
+  #   docker compose exec ollama ollama pull qwen2.5vl:7b
+  ollama:
+    image: ollama/ollama:0.12.6
+    profiles: ["captcha"]
+    expose:
+      - "11434"
+    volumes:
+      - ollama:/root/.ollama
+    restart: unless-stopped
+    # With an NVIDIA GPU, uncomment:
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+
 volumes:
+  ollama:
+    driver: local
   logs:
     driver: local
   exports:
