@@ -1,0 +1,91 @@
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { quickAction } from "../commands/commands.guard.js";
+import { detectCaptcha, solveCaptcha } from "../../services/captcha/solver.js";
+import { createVlmClient, vlmConfigFromEnv } from "../../services/captcha/vlm.js";
+
+interface SolveBody {
+  maxRounds?: number;
+  submit?: boolean;
+}
+
+const resultSchema = {
+  type: "object",
+  properties: {
+    kind: { type: "string", enum: ["recaptcha_v2", "hcaptcha", "turnstile", "text", "none"] },
+    solved: { type: "boolean" },
+    status: { type: "string", enum: ["solved", "filled", "failed", "unsupported", "not_found"] },
+    rounds: { type: "integer" },
+    message: { type: "string" },
+  },
+} as const;
+
+/**
+ * CAPTCHA solving on the session's current page with a self-hosted vision model.
+ * Off unless CAPTCHA_SOLVER_ENABLED=true.
+ */
+async function routes(server: FastifyInstance) {
+  const ask = createVlmClient(vlmConfigFromEnv());
+
+  server.get(
+    "/captcha/detect",
+    {
+      schema: {
+        operationId: "detectCaptcha",
+        description: "Report which CAPTCHA, if any, is on the session's current page.",
+        tags: ["Captcha"],
+        summary: "Detect a CAPTCHA",
+        response: {
+          200: { type: "object", properties: { kind: resultSchema.properties.kind } },
+        },
+      },
+    },
+    async (_request: FastifyRequest, reply: FastifyReply) => {
+      const page = await server.cdpService.getPrimaryPage();
+      return reply.send({ kind: await detectCaptcha(page) });
+    },
+  );
+
+  server.post(
+    "/captcha/solve",
+    {
+      schema: {
+        operationId: "solveCaptcha",
+        description:
+          "Solve the CAPTCHA on the session's current page with the configured vision model. " +
+          "Handles reCAPTCHA v2 image grids and text-in-image CAPTCHAs.",
+        tags: ["Captcha"],
+        summary: "Solve a CAPTCHA",
+        body: {
+          type: "object",
+          properties: {
+            maxRounds: { type: "integer", minimum: 1, maximum: 10, default: 5 },
+            submit: { type: "boolean", default: false },
+          },
+        },
+        response: { 200: resultSchema },
+      },
+    },
+    async (request: FastifyRequest<{ Body: SolveBody }>, reply: FastifyReply) =>
+      quickAction(server, request as never, reply, async () => {
+        const page = await server.cdpService.getPrimaryPage();
+        try {
+          const result = await solveCaptcha(page, ask, {
+            maxRounds: request.body?.maxRounds ?? 5,
+            submit: request.body?.submit ?? false,
+          });
+          return reply.send(result);
+        } catch (err) {
+          request.log.error({ err }, "CAPTCHA solve failed");
+          return reply.code(502).send({
+            kind: "none",
+            solved: false,
+            status: "failed",
+            rounds: 0,
+            message: `Solver error: ${(err as Error).message}`,
+          });
+        }
+      }),
+  );
+}
+
+export default routes;

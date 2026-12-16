@@ -1,6 +1,10 @@
 services:
   api:
-    image: ghcr.io/steel-dev/steel-browser-api:latest
+    # Built from this fork so its additions (the CAPTCHA solver) are included.
+    build:
+      context: .
+      dockerfile: ./api/Dockerfile
+    image: steel-browser-api:fork
     shm_size: 2GB
     mem_limit: 8g
     memswap_limit: 8g
@@ -17,6 +21,11 @@ services:
       - CDP_DOMAIN=${CDP_DOMAIN:-localhost:9223}
       - LOG_STORAGE_ENABLED=false
       - LOG_STORAGE_PATH=/data/logs/browser-logs.duckdb
+      # CAPTCHA solver with a self-hosted vision model (see docs/captcha-solver.md)
+      - CAPTCHA_SOLVER_ENABLED=${CAPTCHA_SOLVER_ENABLED:-false}
+      - CAPTCHA_VLM_URL=${CAPTCHA_VLM_URL:-http://ollama:11434/v1}
+      - CAPTCHA_VLM_MODEL=${CAPTCHA_VLM_MODEL:-qwen2.5vl:7b}
+      - CAPTCHA_VLM_API_KEY=${CAPTCHA_VLM_API_KEY:-}
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:3000/v1/health"]
       interval: 10s
@@ -54,7 +63,29 @@ services:
         condition: service_started
     restart: unless-stopped
 
+  # Optional local vision model for the CAPTCHA solver:
+  #   docker compose --profile captcha up -d
+  #   docker compose exec ollama ollama pull qwen2.5vl:7b
+  ollama:
+    image: ollama/ollama:0.12.6
+    profiles: ["captcha"]
+    expose:
+      - "11434"
+    volumes:
+      - ollama:/root/.ollama
+    restart: unless-stopped
+    # With an NVIDIA GPU, uncomment:
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+
 volumes:
+  ollama:
+    driver: local
   logs:
     driver: local
   exports:

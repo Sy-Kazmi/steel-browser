@@ -116,6 +116,11 @@ const steelBrowserPlugin: FastifyPluginAsync<SteelBrowserConfig> = async (fastif
   if (commands) {
     await fastify.register(commands.default, { prefix: "/v1" });
   }
+  // Vision-model CAPTCHA solver (fork addition), off unless CAPTCHA_SOLVER_ENABLED=true.
+  if (process.env.CAPTCHA_SOLVER_ENABLED === "true" || process.env.CAPTCHA_SOLVER_ENABLED === "1") {
+    const captcha = await import("./modules/captcha/captcha.routes.js");
+    await fastify.register(captcha.default, { prefix: "/v1" });
+  }
 
   const enableLogsRoutes = opts.logging?.enableLogsRoutes ?? true;
   if (enableLogsRoutes) {
