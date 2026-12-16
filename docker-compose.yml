@@ -26,6 +26,8 @@ services:
       - CAPTCHA_VLM_URL=${CAPTCHA_VLM_URL:-http://ollama:11434/v1}
       - CAPTCHA_VLM_MODEL=${CAPTCHA_VLM_MODEL:-qwen2.5vl:7b}
       - CAPTCHA_VLM_API_KEY=${CAPTCHA_VLM_API_KEY:-}
+      # How long to wait for one model answer; raise it when the model runs on CPU.
+      - CAPTCHA_VLM_TIMEOUT_MS=${CAPTCHA_VLM_TIMEOUT_MS:-60000}
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:3000/v1/health"]
       interval: 10s
