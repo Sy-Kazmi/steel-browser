@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   gridFrom,
   isDomainAllowed,
+  middleOfLongestRun,
   parseDomains,
   parseKind,
   parsePoint,
@@ -9,6 +10,7 @@ import {
   solvePuzzle,
   toPage,
 } from "./puzzle.js";
+import { squaresCovered } from "./solver.js";
 
 const box = { x: 100, y: 50, width: 400, height: 200 };
 
@@ -66,16 +68,41 @@ describe("reading replies", () => {
   });
 });
 
+describe("picking answers", () => {
+  it("takes the middle of the longest upright stretch, also across the start", () => {
+    expect(middleOfLongestRun([false, true, true, true, false, true])).toBe(2);
+    expect(middleOfLongestRun([true, false, false, false, true, true])).toBe(5);
+    expect(middleOfLongestRun([false, false])).toBeNull();
+  });
+  it("turns object boxes into the squares they cover", () => {
+    expect(squaresCovered("260,260,740,490", 4, 4)).toEqual([6, 7]);
+    expect(squaresCovered("[[10,10,240,240],[760,760,990,990]]", 4, 4)).toEqual([1, 16]);
+    expect(squaresCovered("none", 4, 4)).toEqual([]);
+  });
+});
+
 describe("solvePuzzle", () => {
-  function fakePage(url: string, opts: { hold?: boolean; closesAfterClick?: boolean } = {}) {
+  function fakePage(
+    url: string,
+    opts: {
+      hold?: boolean;
+      closesAfterClick?: boolean;
+      leavesAfterClick?: boolean;
+      says?: string;
+    } = {},
+  ) {
     let open = true;
+    let clicked = false;
     const click = vi.fn(async () => {
-      if (opts.closesAfterClick) open = false;
+      if (opts.closesAfterClick || opts.leavesAfterClick) open = false;
+      clicked = true;
     });
     const page = {
-      url: () => url,
+      url: () => (opts.leavesAfterClick && clicked ? `${url}/elsewhere` : url),
       evaluate: async (script: string) => {
         if (script.includes("px-captcha")) return Boolean(opts.hold);
+        if (script.includes("scrollX")) return [0, 0];
+        if (script.includes("createTreeWalker")) return opts.says && clicked ? [opts.says] : [];
         if (script.includes("getBoundingClientRect")) return open ? box : null;
         return false;
       },
@@ -108,6 +135,22 @@ describe("solvePuzzle", () => {
     const result = await solvePuzzle(page, ask, { maxRounds: 3, domains: ["mine.test"] });
     expect(click).toHaveBeenCalledWith(300, 150);
     expect(result).toMatchObject({ solved: true, status: "solved", rounds: 1 });
+  });
+  it("does not report solved when a click only led to another page", async () => {
+    const { page } = fakePage("https://mine.test", { leavesAfterClick: true });
+    const ask = vi.fn(async (prompt: string) =>
+      prompt.includes("Which kind") ? "points" : "500,500",
+    );
+    const result = await solvePuzzle(page, ask, { maxRounds: 3, domains: ["mine.test"] });
+    expect(result).toMatchObject({ solved: false, status: "filled" });
+  });
+  it("reports solved when the page confirms it, even if the puzzle stays open", async () => {
+    const { page } = fakePage("https://mine.test", { says: "Passed successfully" });
+    const ask = vi.fn(async (prompt: string) =>
+      prompt.includes("Which kind") ? "points" : "500,500",
+    );
+    const result = await solvePuzzle(page, ask, { maxRounds: 3, domains: ["mine.test"] });
+    expect(result).toMatchObject({ solved: true, rounds: 1 });
   });
   it("does not call the model's own word for it solved", async () => {
     const { page } = fakePage("https://mine.test");

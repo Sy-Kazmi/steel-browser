@@ -1,6 +1,13 @@
 import { deflateSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
-import { changedColumns, changedRows, decodePng, snapToEdges, type Gray } from "./pixels.js";
+import {
+  changedColumns,
+  decodePng,
+  matchOutline,
+  movedRows,
+  snapToEdges,
+  type Gray,
+} from "./pixels.js";
 
 function chunk(type: string, body: Buffer): Buffer {
   const head = Buffer.alloc(8);
@@ -52,12 +59,12 @@ describe("measuring a moved piece", () => {
   const rest = picture([{ x: 10, y: 20, w: 30, h: 15, v: 200 }]);
   const moved = picture([{ x: 60, y: 20, w: 30, h: 15, v: 200 }]);
   it("finds the rows and columns that changed", () => {
-    const rows = changedRows(rest, moved, 24)!;
+    const rows = movedRows(rest, moved, 50)!;
     expect(rows).toEqual({ from: 20, to: 35 });
     expect(changedColumns(rest, moved, rows)).toEqual({ from: 10, to: 90 });
   });
   it("reports nothing when nothing moved", () => {
-    expect(changedRows(rest, rest, 24)).toBeNull();
+    expect(movedRows(rest, rest, 50)).toBeNull();
     expect(changedColumns(rest, rest, { from: 0, to: 60 })).toBeNull();
   });
 });
@@ -69,5 +76,33 @@ describe("snapToEdges", () => {
   });
   it("keeps the estimate when there are no edges", () => {
     expect(snapToEdges(picture([]), { from: 20, to: 35 }, 127, 30, 12)).toBe(127);
+  });
+});
+
+describe("matchOutline", () => {
+  const piece = { x: 10, y: 20, w: 30, h: 20, v: 200 };
+  const rows = { from: 20, to: 40 };
+  it("picks the hole with the piece's outline, not a narrower decoy", () => {
+    const holes = [
+      { x: 70, y: 20, w: 18, h: 20, v: 60 },
+      { x: 130, y: 20, w: 30, h: 20, v: 60 },
+    ];
+    const rest = picture([...holes, piece]);
+    const moved = picture([...holes, { ...piece, x: 45 }]);
+    expect(matchOutline(rest, moved, rows, { from: 10, to: 40 })).toBe(130);
+  });
+  it("moves on to the next hole when the first was wrong", () => {
+    const holes = [
+      { x: 80, y: 20, w: 30, h: 20, v: 70 },
+      { x: 140, y: 20, w: 30, h: 20, v: 60 },
+    ];
+    const rest = picture([...holes, piece]);
+    const moved = picture([...holes, { ...piece, x: 45 }]);
+    expect(matchOutline(rest, moved, rows, { from: 10, to: 40 }, [140])).toBe(80);
+  });
+  it("finds nothing in a plain picture", () => {
+    const rest = picture([piece]);
+    const moved = picture([{ ...piece, x: 60 }]);
+    expect(matchOutline(rest, moved, rows, { from: 10, to: 40 })).toBeNull();
   });
 });

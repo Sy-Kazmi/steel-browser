@@ -14,7 +14,17 @@ const resultSchema = {
   properties: {
     kind: {
       type: "string",
-      enum: ["recaptcha_v2", "hcaptcha", "turnstile", "press_and_hold", "text", "puzzle", "none"],
+      enum: [
+        "recaptcha_v2",
+        "recaptcha_invisible",
+        "hcaptcha",
+        "turnstile",
+        "press_and_hold",
+        "proof_of_work",
+        "text",
+        "puzzle",
+        "none",
+      ],
     },
     solved: { type: "boolean" },
     status: {

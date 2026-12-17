@@ -1,12 +1,22 @@
 import type { ElementHandle, Frame, Page } from "puppeteer-core";
-import { findPuzzle, HOLD_MESSAGE, isPressAndHold, solvePuzzle } from "./puzzle.js";
+import {
+  capture,
+  findPuzzle,
+  HOLD_MESSAGE,
+  isPressAndHold,
+  newSuccess,
+  solvePuzzle,
+  successMessages,
+} from "./puzzle.js";
 import { parseText, type AskVision } from "./vlm.js";
 
 export type CaptchaKind =
   | "recaptcha_v2"
+  | "recaptcha_invisible"
   | "hcaptcha"
   | "turnstile"
   | "press_and_hold"
+  | "proof_of_work"
   | "text"
   | "puzzle"
   | "none";
@@ -48,17 +58,86 @@ async function shrunkShot(page: Page, el: ElementHandle, maxPx = 336): Promise<s
     return (await el.screenshot({ encoding: "base64" })) as string;
   }
   const scale = Math.min(1, maxPx / Math.max(box.width, box.height));
-  return (await page.screenshot({
-    encoding: "base64",
-    clip: { x: box.x, y: box.y, width: box.width, height: box.height, scale },
-  })) as string;
+  return capture(page, box, scale);
+}
+
+/** The reCAPTCHA picture challenge, if it is showing. */
+async function openChallenge(page: Page): Promise<Frame | null> {
+  for (const frame of page.frames().filter(isRecaptchaChallenge)) {
+    const box = await (await frame.frameElement().catch(() => null))?.boundingBox();
+    if (box && box.width > 200 && box.height > 200 && box.y >= 0) return frame;
+  }
+  return null;
+}
+
+/** Widgets that make the browser do a calculation; "done" once their answer is in the form. */
+const PROOF_OF_WORK = `(() => {
+  const shown = [...document.querySelectorAll(".frc-captcha, altcha-widget")].filter((el) => {
+    const r = el.getBoundingClientRect(); return r.width >= 100 && r.height >= 30; });
+  if (!shown.length) return null;
+  const values = [...document.querySelectorAll("[name='frc-captcha-response'], [name='frc-captcha-solution'], [name='altcha']")].map((el) => el.value || "");
+  return values.some((v) => v.length > 40 && !v.startsWith(".")) ? "done" : "working";
+})()`;
+
+async function proofOfWork(page: Page): Promise<"done" | "working" | null> {
+  const state = await page.evaluate(PROOF_OF_WORK).catch(() => null);
+  return state === "done" || state === "working" ? state : null;
+}
+
+/** Some pages remove reCAPTCHA the moment it passes, which breaks off the last check. */
+async function solveUntilItCloses(
+  page: Page,
+  ask: AskVision,
+  options: SolveOptions,
+): Promise<SolveResult> {
+  const before = await successMessages(page);
+  const url = page.url();
+  try {
+    return await solveRecaptchaV2(page, ask, options);
+  } catch (error) {
+    if (!/detached|context was destroyed/i.test((error as Error).message)) throw error;
+    await sleep(1_000);
+    const solved = page.url() === url && (await newSuccess(page, before));
+    return {
+      kind: "recaptcha_v2",
+      solved,
+      status: solved ? "solved" : "filled",
+      rounds: options.maxRounds,
+      message: solved
+        ? "The page confirmed the answer."
+        : "The reCAPTCHA closed. Check whether the page accepted it.",
+    };
+  }
+}
+
+/** Nothing to look at or click: the widget finishes by itself, so just wait for it. */
+async function waitForProofOfWork(page: Page): Promise<SolveResult> {
+  let state = await proofOfWork(page);
+  for (let i = 0; i < 120 && state === "working"; i++) {
+    await sleep(1_000);
+    state = await proofOfWork(page);
+  }
+  const solved = state === "done";
+  return {
+    kind: "proof_of_work",
+    solved,
+    status: solved ? "solved" : "failed",
+    rounds: 0,
+    message: solved
+      ? "The widget finished its calculation by itself."
+      : "The widget did not finish within two minutes.",
+  };
 }
 
 export async function detectCaptcha(page: Page): Promise<CaptchaKind> {
   const frames = page.frames();
-  if (frames.some(isRecaptchaAnchor)) return "recaptcha_v2";
+  const anchors = frames.filter(isRecaptchaAnchor);
+  if (anchors.some((f) => !/[?&]size=invisible/.test(f.url()))) return "recaptcha_v2";
+  // Invisible v2 and v3 look alike until a picture challenge opens.
+  if (anchors.length) return (await openChallenge(page)) ? "recaptcha_v2" : "recaptcha_invisible";
   if (frames.some((f) => /hcaptcha\.com\/captcha/.test(f.url()))) return "hcaptcha";
   if (frames.some((f) => /challenges\.cloudflare\.com/.test(f.url()))) return "turnstile";
+  if (await proofOfWork(page)) return "proof_of_work";
   if (await isPressAndHold(page)) return "press_and_hold";
   if (await markTextCaptcha(page)) return "text";
   if (await findPuzzle(page)) return "puzzle";
@@ -73,7 +152,7 @@ export async function solveCaptcha(
   const kind = await detectCaptcha(page);
   switch (kind) {
     case "recaptcha_v2":
-      return solveRecaptchaV2(page, ask, options);
+      return solveUntilItCloses(page, ask, options);
     case "text":
       return solveTextCaptcha(page, ask, options);
     case "hcaptcha":
@@ -84,6 +163,17 @@ export async function solveCaptcha(
           maxRounds: options.maxRounds,
           domains: options.puzzleDomains ?? [],
         })),
+      };
+    case "proof_of_work":
+      return waitForProofOfWork(page);
+    case "recaptcha_invisible":
+      return {
+        kind,
+        solved: false,
+        status: "unsupported",
+        rounds: 0,
+        message:
+          "This reCAPTCHA scores the visitor and shows no picture. If the page's own button opens a picture challenge, call solve again.",
       };
     case "turnstile":
     case "press_and_hold":
@@ -134,6 +224,9 @@ const MARK_TEXT_CAPTCHA = `(() => {
     })
     .sort((a, b) => dist(a) - dist(b))[0];
   input.setAttribute("data-steel-captcha", "input");
+  // A label that asks something is the challenge itself, whatever pictures are nearby.
+  const asks = input.labels && input.labels[0];
+  if (asks && /\\?\\s*$/.test(asks.textContent.trim())) { asks.setAttribute("data-steel-captcha", "question"); return "question"; }
   if (img) { img.setAttribute("data-steel-captcha", "image"); return "image"; }
   // No picture: a question CAPTCHA ("If tomorrow is Saturday, what day is today?").
   const question = (input.labels && input.labels[0]) || Array.from(document.querySelectorAll("label, p, span, div, h3, h4"))
@@ -166,6 +259,7 @@ async function solveTextCaptcha(
       message: "CAPTCHA image or answer box disappeared.",
     };
   }
+  const before = await successMessages(page);
   const shot = await shrunkShot(page, (img ?? question)!, options.maxImagePx);
   const answer = parseText(
     await ask(
@@ -189,7 +283,20 @@ async function solveTextCaptcha(
   }
   await input.click({ clickCount: 3 });
   await input.type(answer, { delay: 60 + Math.random() * 60 });
-  if (options.submit) await input.press("Enter");
+  if (options.submit) {
+    const url = page.url();
+    await input.press("Enter");
+    await sleep(2_000);
+    if (page.url() === url && (await newSuccess(page, before))) {
+      return {
+        kind: "text",
+        solved: true,
+        status: "solved",
+        rounds: 1,
+        message: "The page confirmed the answer.",
+      };
+    }
+  }
   return {
     kind: "text",
     solved: false,
@@ -197,6 +304,26 @@ async function solveTextCaptcha(
     rounds: 1,
     message: `Typed the model's reading (${answer.length} characters). The site decides whether it is right when the form is sent.`,
   };
+}
+
+/** Numbers (from 1) of the squares that the boxes in a reply cover; slight overlaps do not count. */
+export function squaresCovered(reply: string, rows: number, cols: number): number[] {
+  const boxes = reply
+    .split(/;|\n|\]\s*,\s*\[/)
+    .map((part) => (part.match(/\d+(?:\.\d+)?/g) ?? []).map(Number))
+    .filter((n) => n.length === 4 && n.every((v) => v <= 1000) && n[2]! > n[0]! && n[3]! > n[1]!);
+  const [w, h] = [1000 / cols, 1000 / rows];
+  const picks: number[] = [];
+  for (let i = 0; i < rows * cols; i++) {
+    const [x, y] = [(i % cols) * w, Math.floor(i / cols) * h];
+    const covered = boxes.some(([l, t, r, b]) => {
+      const across = Math.min(r!, x + w) - Math.max(l!, x);
+      const down = Math.min(b!, y + h) - Math.max(t!, y);
+      return across > w * 0.12 && down > h * 0.12;
+    });
+    if (covered) picks.push(i + 1);
+  }
+  return picks;
 }
 
 // ── reCAPTCHA v2: checkbox, then image-grid rounds ───────────────────────────
@@ -223,7 +350,7 @@ async function solveRecaptchaV2(
   const anchor = page.frames().find(isRecaptchaAnchor);
   if (!anchor) return result("not_found", 0, "reCAPTCHA checkbox not found.");
 
-  if (!(await anchorChecked(anchor))) {
+  if (!(await openChallenge(page)) && !(await anchorChecked(anchor))) {
     const box = await anchor
       .waitForSelector("#recaptcha-anchor", { timeout: 10_000 })
       .catch(() => null);
@@ -292,7 +419,18 @@ async function solveRecaptchaV2(
         // left" round, only the tiles clicked last pass have new pictures to check.
         const toCheck = pass === 0 ? tiles.map((_, i) => i + 1) : lastClicked;
         const picks: number[] = [];
-        for (const n of toCheck) {
+        // A 4x4 challenge is one photo cut into squares. A single square rarely shows enough to
+        // recognise, so find the object in the whole photo and take the squares it covers.
+        const whole = cols === 4 ? await challenge.$("#rc-imageselect-target") : null;
+        if (whole) {
+          const reply = await ask(
+            `Find every one of these in the photo: ${target}. Reply with only their boxes as left,top,right,bottom; one box per object, separated by semicolons, or none. Coordinates go from 0 to 1000, measured from the top left.`,
+            await shrunkShot(page, whole, 800),
+            { maxTokens: 200 },
+          );
+          picks.push(...squaresCovered(reply, rows, cols));
+        }
+        for (const n of whole ? [] : toCheck) {
           const tile = tiles[n - 1];
           if (!tile) continue;
           const shot = await shrunkShot(page, tile, options.maxImagePx);

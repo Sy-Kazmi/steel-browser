@@ -11,9 +11,10 @@ CAPTCHA images are sent to a third-party solving service.
 |---|---|---|
 | Text in an image (distorted letters and digits next to an answer box) | Yes | The model reads the characters; they are typed into the box. |
 | reCAPTCHA v2 ("I'm not a robot" + picture grid) | Yes | Ticks the box; for each picture round the model picks the matching tiles, then Verify. Handles "click until none are left" rounds. |
-| Other visual puzzles (click, select, slider, hCaptcha pictures) | On approved domains | The generic puzzle solver below. |
+| GeeTest v3/v4 sliders, MTCaptcha, click-in-order, rotate, hCaptcha pictures, other visual puzzles | On approved domains | The generic puzzle solver below. |
+| Friendly Captcha, ALTCHA (`proof_of_work`) | Waits | Nothing to answer: the browser does a calculation. The solver waits up to two minutes for it. |
 | Press and hold | No | Detected as `press_and_hold` and reported as `unsupported`; it judges the visitor, not an answer. |
-| Cloudflare Turnstile, reCAPTCHA v3, invisible checks | No | These score the browser and its behaviour; there is no picture for a model to answer. |
+| Cloudflare Turnstile, reCAPTCHA v3 and invisible (`recaptcha_invisible`) | No | These score the browser and its behaviour; there is no picture for a model to answer. If an invisible reCAPTCHA opens a picture challenge, call solve again and it is handled as v2. |
 
 Expect partial success on reCAPTCHA grids: it depends on the model, and Google often
 refuses challenges from datacenter IPs ("Try again later"), which no solver can get past.
@@ -59,7 +60,7 @@ curl -H "Steel-Api-Key: $KEY" -H "Content-Type: application/json" \
 
 `status` is one of:
 
-- `solved`: the site confirmed it (reCAPTCHA ticked).
+- `solved`: the page confirmed it (a token, a success message, or the puzzle closed).
 - `filled`: a text answer was typed in; the site checks it when the form is sent. Pass `"submit": true` to press Enter.
 - `failed`, `unsupported`, `not_allowed`, `not_found`: see `message`. Do not retry `unsupported` or `not_allowed`.
 
@@ -69,13 +70,14 @@ A typical agent loop: navigate, call `/v1/captcha/detect`, and if it is not `non
 ## Generic puzzle solver
 
 For a puzzle with no dedicated solver, the model is asked what kind it is (grid of pictures,
-places to click, slider, typed answer), then one small question at a time. The solver acts,
+places to click, slider, picture to turn, typed answer), then one small question at a time. The solver acts,
 looks again, and repeats for up to `maxRounds` rounds. For sliders, the model only finds the
-handle and the hole; two short test moves then show exactly how the piece follows the handle.
+handle; two short test moves show how the piece follows it, and the hole is found by matching
+the piece's outline (the model is asked only if nothing matches).
 
 - It runs only on the domains in `CAPTCHA_PUZZLE_DOMAINS` (subdomains included). Empty means
   off; anywhere else the result is `not_allowed`.
-- `solved` means the puzzle closed or issued a token. If only the model thinks it is solved,
+- `solved` means the puzzle closed, issued a token or the page said so. If only the model thinks it is solved,
   the result is `filled`.
 - It needs a model that gives coordinates from 0 to 1000, such as Qwen3-VL. Qwen2.5-VL does not.
 - Mouse movement is plain and direct. It does not disguise the browser or imitate a person.

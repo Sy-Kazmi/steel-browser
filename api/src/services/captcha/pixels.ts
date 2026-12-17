@@ -84,29 +84,29 @@ export function changedColumns(a: Gray, b: Gray, rows: Span): Span | null {
   return to < 0 ? null : { from, to };
 }
 
-/** The unbroken run of rows around `y` that differ between two pictures. */
-export function changedRows(a: Gray, b: Gray, y: number): Span | null {
-  const changed = (row: number) => {
-    if (row < 0 || row >= a.height) return false;
+/**
+ * Rows of the piece that moved with a slider handle: the tallest unbroken run of changed rows
+ * that does not include the handle's own row. When the piece itself is dragged, the only run
+ * is the one under the mouse, and that is returned.
+ */
+export function movedRows(a: Gray, b: Gray, handleY: number): Span | null {
+  const runs: Span[] = [];
+  for (let row = 0; row < a.height; row++) {
     let count = 0;
-    for (let x = 0; x < a.width; x++) {
+    for (let x = 0; x < a.width && count < 2; x++) {
       const i = row * a.width + x;
-      if (Math.abs(a.data[i]! - b.data[i]!) > CHANGED && ++count >= 2) return true;
+      if (Math.abs(a.data[i]! - b.data[i]!) > CHANGED) count++;
     }
-    return false;
-  };
-  // The estimate of y may be a little off the piece, so look for the nearest changed row.
-  let near = -1;
-  for (let d = 0; d <= a.height * 0.1 && near < 0; d++) {
-    if (changed(Math.round(y) - d)) near = Math.round(y) - d;
-    else if (changed(Math.round(y) + d)) near = Math.round(y) + d;
+    if (count < 2) continue;
+    const last = runs.at(-1);
+    // A row or two that happen to match do not split the piece.
+    if (last && row - last.to <= 3) last.to = row + 1;
+    else runs.push({ from: row, to: row + 1 });
   }
-  if (near < 0) return null;
-  let from = near;
-  let to = near + 1;
-  while (changed(from - 1)) from--;
-  while (changed(to)) to++;
-  return { from, to };
+  const tallest = (list: Span[]) =>
+    list.filter((r) => r.to - r.from >= 12).sort((p, q) => q.to - q.from - (p.to - p.from))[0] ??
+    null;
+  return tallest(runs.filter((r) => handleY < r.from || handleY >= r.to)) ?? tallest(runs);
 }
 
 /**
@@ -151,4 +151,133 @@ export function snapToEdges(
     }
   }
   return bestScore > 4 && bestScore > (1.8 * total) / tried ? best : Math.round(estimate);
+}
+
+/** Filled shape of the piece: for each pixel of its box, 1 where the piece is. */
+function pieceShape(rest: Gray, moved: Gray, rows: Span, piece: Span, brighter: boolean) {
+  const w = piece.to - piece.from;
+  const h = rows.to - rows.from;
+  const across = new Uint8Array(w * h);
+  const down = new Uint8Array(w * h);
+  const is = (x: number, y: number) => {
+    const i = (rows.from + y) * rest.width + piece.from + x;
+    const change = rest.data[i]! - moved.data[i]!;
+    return brighter ? change > CHANGED : Math.abs(change) > CHANGED;
+  };
+  // Fill between the outermost pixels, both ways, so a piece that partly matches its
+  // background has no gaps while notches in its sides stay open.
+  for (let y = 0; y < h; y++) {
+    let [first, last] = [-1, -1];
+    for (let x = 0; x < w; x++) if (is(x, y)) [first, last] = [first < 0 ? x : first, x];
+    if (first >= 0) across.fill(1, y * w + first, y * w + last + 1);
+  }
+  for (let x = 0; x < w; x++) {
+    let [first, last] = [-1, -1];
+    for (let y = 0; y < h; y++) if (is(x, y)) [first, last] = [first < 0 ? y : first, y];
+    for (let y = first; first >= 0 && y <= last; y++) down[y * w + x] = 1;
+  }
+  return { w, h, data: across.map((v, i) => v & down[i]!) };
+}
+
+/**
+ * Find the hole with the same outline as the piece. `rest` shows the piece at home and `moved`
+ * shows it well clear of there, so the pixels that changed at home are its shape. That outline
+ * is slid over the picture; a hole is darker, or lighter, just inside it all the way round. The shape is
+ * also tried without pixels the piece made darker, which are its shadow.
+ * Places in `skip` were already tried and wrong.
+ * Returns the hole's left edge, or null when no place fits clearly.
+ */
+export function matchOutline(
+  rest: Gray,
+  moved: Gray,
+  rows: Span,
+  piece: Span,
+  skip: Iterable<number> = [],
+): number | null {
+  const wrong = [...skip];
+  // The piece itself, still at home, is not part of the picture that is searched.
+  const at = (x: number, y: number) =>
+    x >= piece.to && y >= 0 && x < rest.width && y < rest.height
+      ? rest.data[y * rest.width + x]!
+      : null;
+  let best: { x: number; score: number } | null = null;
+
+  for (const brighter of [false, true]) {
+    const { w, h, data } = pieceShape(rest, moved, rows, piece, brighter);
+    const filled = (x: number, y: number) =>
+      x >= 0 && y >= 0 && x < w && y < h && Boolean(data[y * w + x]);
+    const outline: { x: number; y: number; dx: number; dy: number }[] = [];
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        if (!filled(x, y)) continue;
+        for (const [dx, dy] of [
+          [-1, 0],
+          [1, 0],
+          [0, -1],
+          [0, 1],
+        ] as const) {
+          if (!filled(x + dx, y + dy)) outline.push({ x, y, dx, dy });
+        }
+      }
+    }
+    if (outline.length < 40) continue;
+
+    const scores: { x: number; score: number }[] = [];
+    for (let left = piece.to + 2; left + w <= rest.width + w / 4; left++) {
+      if (wrong.some((x) => Math.abs(x - left) < w / 8)) continue;
+      let top = 0;
+      for (let shift = -3; shift <= 3; shift++) {
+        let sum = 0;
+        for (const { x, y, dx, dy } of outline) {
+          const [px, py] = [left + x, rows.from + y + shift];
+          const inside = at(px - dx * 2, py - dy * 2);
+          const outside = at(px + dx * 3, py + dy * 3);
+          // Capped, so a few very bright details cannot outweigh a whole outline.
+          if (inside !== null && outside !== null) {
+            sum += Math.max(-25, Math.min(25, outside - inside));
+          }
+        }
+        top = Math.max(top, Math.abs(sum) / outline.length);
+      }
+      scores.push({ x: left, score: top });
+    }
+    const found = scores.reduce((p, q) => (q.score > p.score ? q : p), { x: 0, score: 0 });
+    const rival = Math.max(
+      0,
+      ...scores.filter((s) => Math.abs(s.x - found.x) > w / 4).map((s) => s.score),
+    );
+    if (found.score >= 4 && found.score > rival * 1.05 && found.score > (best?.score ?? 0)) {
+      best = found;
+    }
+  }
+  return best?.x ?? null;
+}
+
+/** Where the piece is now, looking for its own picture within `reach` of the expected place. */
+export function locatePiece(
+  rest: Gray,
+  moved: Gray,
+  now: Gray,
+  rows: Span,
+  piece: Span,
+  expected: number,
+  reach: number,
+): number | null {
+  const { w, h, data } = pieceShape(rest, moved, rows, piece, false);
+  let best: { x: number; difference: number } | null = null;
+  for (let x = Math.round(expected - reach); x <= expected + reach; x++) {
+    let sum = 0;
+    let count = 0;
+    for (let row = 0; row < h; row++) {
+      for (let col = 0; col < w; col++) {
+        if (!data[row * w + col] || x + col < 0 || x + col >= now.width) continue;
+        const y = (rows.from + row) * now.width;
+        sum += Math.abs(now.data[y + x + col]! - rest.data[y + piece.from + col]!);
+        count++;
+      }
+    }
+    const difference = count ? sum / count : Infinity;
+    if (!best || difference < best.difference) best = { x, difference };
+  }
+  return best && best.difference < 45 ? best.x : null;
 }
