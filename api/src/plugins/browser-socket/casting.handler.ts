@@ -24,16 +24,13 @@ export async function handleCastSession(
   sessionService: SessionService,
   params: Record<string, string> | undefined,
 ): Promise<void> {
-  const id = request.url?.split("/sessions/")[1].split("/cast")[0];
-
-  if (!id) {
-    console.error("Cast Session ID not found");
-    socket.destroy();
-    return;
-  }
+  // The live viewer (live-session-streamer.ejs) connects to /v1/sessions/cast with no
+  // session id, while API clients may use /v1/sessions/<id>/cast. Only check the id
+  // when one is given; otherwise cast the active session.
+  const id = request.url?.match(/\/sessions\/([^/?#]+)\/cast(?:[/?#]|$)/)?.[1];
 
   const session = await sessionService.activeSession;
-  if (!session || session.id !== id) {
+  if (!session || (id && session.id !== id)) {
     console.error(`Cast Session ${id} not found`);
     socket.destroy();
     return;
