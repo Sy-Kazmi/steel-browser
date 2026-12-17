@@ -160,6 +160,36 @@ describe("handleCastSession cleanup", () => {
     expect(mockDisconnect).toHaveBeenCalledTimes(1);
   });
 
+  it("casts the active session when the viewer connects without a session id", async () => {
+    // live-session-streamer.ejs connects to /v1/sessions/cast with no id.
+    await handleCastSession(
+      { url: "/v1/sessions/cast?tabInfo=true" } as any,
+      mockSocket as any,
+      Buffer.alloc(0),
+      mockWss as any,
+      mockSessionService as any,
+      undefined,
+    );
+    await upgradePromise;
+
+    expect(puppeteer.connect).toHaveBeenCalledTimes(1);
+    mockWs.emit("close");
+  });
+
+  it("refuses a cast for a session id that is not the active one", async () => {
+    await handleCastSession(
+      { url: "/v1/sessions/some-other-session/cast?tabInfo=true" } as any,
+      mockSocket as any,
+      Buffer.alloc(0),
+      mockWss as any,
+      mockSessionService as any,
+      undefined,
+    );
+
+    expect(puppeteer.connect).not.toHaveBeenCalled();
+    expect(mockSocket.destroy).toHaveBeenCalled();
+  });
+
   it("closes the tab discovery socket when the browser goes away", async () => {
     const mockRequest = {
       url: "/v1/sessions/session-abc/cast?tabInfo=true",
