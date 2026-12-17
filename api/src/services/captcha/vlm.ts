@@ -18,7 +18,7 @@ export interface VlmConfig {
 export function vlmConfigFromEnv(env: NodeJS.ProcessEnv = process.env): VlmConfig {
   return {
     url: (env.CAPTCHA_VLM_URL || "http://ollama:11434/v1").replace(/\/+$/, ""),
-    model: env.CAPTCHA_VLM_MODEL || "qwen2.5vl:7b",
+    model: env.CAPTCHA_VLM_MODEL || "qwen3-vl:8b-instruct",
     apiKey: env.CAPTCHA_VLM_API_KEY || undefined,
     timeoutMs: Number(env.CAPTCHA_VLM_TIMEOUT_MS || 60_000),
     maxTokens: Number(env.CAPTCHA_VLM_MAX_TOKENS || 40),
@@ -26,10 +26,14 @@ export function vlmConfigFromEnv(env: NodeJS.ProcessEnv = process.env): VlmConfi
   };
 }
 
-export type AskVision = (prompt: string, imageBase64Png: string) => Promise<string>;
+export type AskVision = (
+  prompt: string,
+  imageBase64Png: string,
+  options?: { maxTokens?: number },
+) => Promise<string>;
 
 export function createVlmClient(config: VlmConfig): AskVision {
-  return async (prompt, imageBase64Png) => {
+  return async (prompt, imageBase64Png, options) => {
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     if (config.apiKey) headers.Authorization = `Bearer ${config.apiKey}`;
 
@@ -40,7 +44,7 @@ export function createVlmClient(config: VlmConfig): AskVision {
       body: JSON.stringify({
         model: config.model,
         temperature: 0,
-        max_tokens: config.maxTokens,
+        max_tokens: options?.maxTokens ?? config.maxTokens,
         messages: [
           {
             role: "user",

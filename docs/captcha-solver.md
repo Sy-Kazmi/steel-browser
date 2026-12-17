@@ -11,7 +11,8 @@ CAPTCHA images are sent to a third-party solving service.
 |---|---|---|
 | Text in an image (distorted letters and digits next to an answer box) | Yes | The model reads the characters; they are typed into the box. |
 | reCAPTCHA v2 ("I'm not a robot" + picture grid) | Yes | Ticks the box; for each picture round the model picks the matching tiles, then Verify. Handles "click until none are left" rounds. |
-| hCaptcha | Not yet | Reported as `unsupported`. |
+| Other visual puzzles (click, select, slider, hCaptcha pictures) | On approved domains | The generic puzzle solver below. |
+| Press and hold | No | Detected as `press_and_hold` and reported as `unsupported`; it judges the visitor, not an answer. |
 | Cloudflare Turnstile, reCAPTCHA v3, invisible checks | No | These score the browser and its behaviour; there is no picture for a model to answer. |
 
 Expect partial success on reCAPTCHA grids: it depends on the model, and Google often
@@ -24,7 +25,7 @@ A 7B model is enough for text CAPTCHAs; larger models do better on grids.
 
    ```bash
    docker compose --profile captcha up -d
-   docker compose exec ollama ollama pull qwen2.5vl:7b
+   docker compose exec ollama ollama pull qwen3-vl:8b-instruct
    ```
 
    A GPU is strongly recommended; on CPU each answer can take 20–60 seconds.
@@ -36,7 +37,7 @@ A 7B model is enough for text CAPTCHAs; larger models do better on grids.
    ```bash
    CAPTCHA_SOLVER_ENABLED=true
    CAPTCHA_VLM_URL=http://ollama:11434/v1
-   CAPTCHA_VLM_MODEL=qwen2.5vl:7b
+   CAPTCHA_VLM_MODEL=qwen3-vl:8b-instruct
    ```
 
 3. `docker compose up -d --build api`
@@ -60,10 +61,23 @@ curl -H "Steel-Api-Key: $KEY" -H "Content-Type: application/json" \
 
 - `solved`: the site confirmed it (reCAPTCHA ticked).
 - `filled`: a text answer was typed in; the site checks it when the form is sent. Pass `"submit": true` to press Enter.
-- `failed`, `unsupported`, `not_found`: see `message`.
+- `failed`, `unsupported`, `not_allowed`, `not_found`: see `message`. Do not retry `unsupported` or `not_allowed`.
 
 A typical agent loop: navigate, call `/v1/captcha/detect`, and if it is not `none`, call
 `/v1/captcha/solve` before carrying on.
+
+## Generic puzzle solver
+
+For a puzzle with no dedicated solver, the model is asked what kind it is (grid of pictures,
+places to click, slider, typed answer), then one small question at a time. The solver acts,
+looks again, and repeats for up to `maxRounds` rounds. Sliders are the least reliable.
+
+- It runs only on the domains in `CAPTCHA_PUZZLE_DOMAINS` (subdomains included). Empty means
+  off; anywhere else the result is `not_allowed`.
+- `solved` means the puzzle closed or issued a token. If only the model thinks it is solved,
+  the result is `filled`.
+- It needs a model that gives coordinates from 0 to 1000, such as Qwen3-VL. Qwen2.5-VL does not.
+- Mouse movement is plain and direct. It does not disguise the browser or imitate a person.
 
 ## Use responsibly
 

@@ -1,7 +1,15 @@
 import type { ElementHandle, Frame, Page } from "puppeteer-core";
+import { findPuzzle, HOLD_MESSAGE, isPressAndHold, solvePuzzle } from "./puzzle.js";
 import { parseText, type AskVision } from "./vlm.js";
 
-export type CaptchaKind = "recaptcha_v2" | "hcaptcha" | "turnstile" | "text" | "none";
+export type CaptchaKind =
+  | "recaptcha_v2"
+  | "hcaptcha"
+  | "turnstile"
+  | "press_and_hold"
+  | "text"
+  | "puzzle"
+  | "none";
 
 export interface SolveOptions {
   /** Longest side, in pixels, of the images sent to the model (smaller is faster). */
@@ -10,13 +18,15 @@ export interface SolveOptions {
   maxRounds: number;
   /** Press Enter in the answer box after filling a text CAPTCHA. */
   submit: boolean;
+  /** Domains where the generic puzzle solver may run; empty turns it off. */
+  puzzleDomains?: string[];
 }
 
 export interface SolveResult {
   kind: CaptchaKind;
   solved: boolean;
   /** "filled" means the answer was typed in but the site has not confirmed it yet. */
-  status: "solved" | "filled" | "failed" | "unsupported" | "not_found";
+  status: "solved" | "filled" | "failed" | "unsupported" | "not_allowed" | "not_found";
   rounds: number;
   message: string;
 }
@@ -49,7 +59,9 @@ export async function detectCaptcha(page: Page): Promise<CaptchaKind> {
   if (frames.some(isRecaptchaAnchor)) return "recaptcha_v2";
   if (frames.some((f) => /hcaptcha\.com\/captcha/.test(f.url()))) return "hcaptcha";
   if (frames.some((f) => /challenges\.cloudflare\.com/.test(f.url()))) return "turnstile";
+  if (await isPressAndHold(page)) return "press_and_hold";
   if (await markTextCaptcha(page)) return "text";
+  if (await findPuzzle(page)) return "puzzle";
   return "none";
 }
 
@@ -65,7 +77,16 @@ export async function solveCaptcha(
     case "text":
       return solveTextCaptcha(page, ask, options);
     case "hcaptcha":
+    case "puzzle":
+      return {
+        kind,
+        ...(await solvePuzzle(page, ask, {
+          maxRounds: options.maxRounds,
+          domains: options.puzzleDomains ?? [],
+        })),
+      };
     case "turnstile":
+    case "press_and_hold":
       return {
         kind,
         solved: false,
@@ -74,7 +95,7 @@ export async function solveCaptcha(
         message:
           kind === "turnstile"
             ? "Cloudflare Turnstile checks the browser, not a picture, so a vision model cannot answer it."
-            : "hCaptcha is not supported by the vision solver yet.",
+            : HOLD_MESSAGE,
       };
     default:
       return {
