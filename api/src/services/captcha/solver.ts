@@ -1,9 +1,11 @@
-import type { Frame, Page } from "puppeteer-core";
-import { parseText, parseTiles, type AskVision } from "./vlm.js";
+import type { ElementHandle, Frame, Page } from "puppeteer-core";
+import { parseText, type AskVision } from "./vlm.js";
 
 export type CaptchaKind = "recaptcha_v2" | "hcaptcha" | "turnstile" | "text" | "none";
 
 export interface SolveOptions {
+  /** Longest side, in pixels, of the images sent to the model (smaller is faster). */
+  maxImagePx?: number;
   /** Most image rounds to attempt on a grid challenge. */
   maxRounds: number;
   /** Press Enter in the answer box after filling a text CAPTCHA. */
@@ -19,11 +21,28 @@ export interface SolveResult {
   message: string;
 }
 
+const debug = process.env.CAPTCHA_DEBUG === "true" || process.env.CAPTCHA_DEBUG === "1";
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const jitter = (min: number, max: number) => sleep(min + Math.random() * (max - min));
 
 const isRecaptchaAnchor = (f: Frame) => /\/recaptcha\/(api2|enterprise)\/anchor/.test(f.url());
 const isRecaptchaChallenge = (f: Frame) => /\/recaptcha\/(api2|enterprise)\/bframe/.test(f.url());
+
+/**
+ * Screenshot an element (also inside an iframe) scaled down so its longest side is at
+ * most maxPx. Fewer pixels means fewer image tokens, which is most of a CPU model's time.
+ */
+async function shrunkShot(page: Page, el: ElementHandle, maxPx = 336): Promise<string> {
+  const box = await el.boundingBox();
+  if (!box || box.width < 1 || box.height < 1) {
+    return (await el.screenshot({ encoding: "base64" })) as string;
+  }
+  const scale = Math.min(1, maxPx / Math.max(box.width, box.height));
+  return (await page.screenshot({
+    encoding: "base64",
+    clip: { x: box.x, y: box.y, width: box.width, height: box.height, scale },
+  })) as string;
+}
 
 export async function detectCaptcha(page: Page): Promise<CaptchaKind> {
   const frames = page.frames();
@@ -73,17 +92,35 @@ export async function solveCaptcha(
 // Kept as a string so bundlers (tsx/esbuild in dev) cannot inject helpers that
 // do not exist inside the page.
 const MARK_TEXT_CAPTCHA = `(() => {
+  document.querySelectorAll("[data-steel-captcha]").forEach((el) => el.removeAttribute("data-steel-captcha"));
   const words = (el) => [el.id, el.getAttribute("name"), String(el.className), el.getAttribute("alt"),
     el.getAttribute("src"), el.getAttribute("placeholder"), el.getAttribute("aria-label")].filter(Boolean).join(" ");
   const looksLikeCaptcha = (el) => /captcha|security.?code|verification.?code|verify.?code/i.test(words(el));
   const visible = (el) => { const r = el.getBoundingClientRect(); return r.width > 20 && r.height > 10; };
-  const img = Array.from(document.querySelectorAll("img, canvas")).find((el) => looksLikeCaptcha(el) && visible(el));
+  const center = (el) => { const r = el.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; };
   const input = Array.from(document.querySelectorAll("input")).find((el) =>
     (el.type === "text" || el.type === "" || el.type === "tel") && looksLikeCaptcha(el) && visible(el));
-  if (!img || !input) return false;
-  img.setAttribute("data-steel-captcha", "image");
+  if (!input) return false;
+  const [ix, iy] = center(input);
+  const dist = (el) => { const [x, y] = center(el); return Math.hypot(x - ix, y - iy); };
+  // The CAPTCHA image is the picture nearest the answer box; logos and icons don't count.
+  const img = Array.from(document.querySelectorAll("img, canvas"))
+    .filter((el) => {
+      if (!visible(el) || /logo|icon|avatar|sprite/i.test(words(el)) || dist(el) >= 400) return false;
+      // Text CAPTCHAs are wide, short strips; square pictures nearby are decoration.
+      const r = el.getBoundingClientRect();
+      return looksLikeCaptcha(el) || (r.width / r.height >= 1.8 && r.height <= 150);
+    })
+    .sort((a, b) => dist(a) - dist(b))[0];
   input.setAttribute("data-steel-captcha", "input");
-  return true;
+  if (img) { img.setAttribute("data-steel-captcha", "image"); return "image"; }
+  // No picture: a question CAPTCHA ("If tomorrow is Saturday, what day is today?").
+  const question = (input.labels && input.labels[0]) || Array.from(document.querySelectorAll("label, p, span, div, h3, h4"))
+    .filter((el) => visible(el) && el.children.length === 0 && /\\?\\s*$/.test(el.textContent.trim()) && dist(el) < 250)
+    .sort((a, b) => dist(a) - dist(b))[0];
+  if (question) { question.setAttribute("data-steel-captcha", "question"); return "question"; }
+  input.removeAttribute("data-steel-captcha");
+  return false;
 })()`;
 
 /** Tags the CAPTCHA image and its answer box with data attributes; true if both were found. */
@@ -96,9 +133,10 @@ async function solveTextCaptcha(
   ask: AskVision,
   options: SolveOptions,
 ): Promise<SolveResult> {
-  const img = await page.$('[data-steel-captcha="image"]');
   const input = await page.$('[data-steel-captcha="input"]');
-  if (!img || !input) {
+  const img = await page.$('[data-steel-captcha="image"]');
+  const question = img ? null : await page.$('[data-steel-captcha="question"]');
+  if (!input || (!img && !question)) {
     return {
       kind: "text",
       solved: false,
@@ -107,14 +145,18 @@ async function solveTextCaptcha(
       message: "CAPTCHA image or answer box disappeared.",
     };
   }
-  const shot = (await img.screenshot({ encoding: "base64" })) as string;
+  const shot = await shrunkShot(page, (img ?? question)!, options.maxImagePx);
   const answer = parseText(
     await ask(
-      "This image is a CAPTCHA. Read the characters exactly as shown, keeping upper and lower case. " +
-        "Reply with only the characters, with no spaces, quotes or explanation.",
+      img
+        ? "This image is a CAPTCHA. Read the characters exactly as shown, keeping upper and lower case. " +
+            "Reply with only the characters, with no spaces, quotes or explanation."
+        : "This image shows a short question used as a CAPTCHA. Answer it with a single word or number only, no explanation.",
       shot,
     ),
   );
+  if (debug)
+    console.log(`[captcha] text (${img ? "image" : "question"}) -> model answered "${answer}"`);
   if (!answer) {
     return {
       kind: "text",
@@ -171,11 +213,21 @@ async function solveRecaptchaV2(
   }
   if (await anchorChecked(anchor)) return result("solved", 0, "Passed on the checkbox alone.");
 
+  let lastError = "";
   for (let round = 1; round <= options.maxRounds; round++) {
+    // A slow model can outlive a challenge: Google then expires it or swaps in a new
+    // one. Re-find the challenge every round and carry on after a failed step.
+    if (await anchor.$(".recaptcha-checkbox-expired").catch(() => null)) {
+      await anchor.click("#recaptcha-anchor").catch(() => {});
+      await sleep(2_500);
+      if (await anchorChecked(anchor))
+        return result("solved", round - 1, "Passed on the checkbox after the challenge expired.");
+    }
+
     const challenge = page.frames().find(isRecaptchaChallenge);
     if (!challenge) return result("failed", round - 1, "No image challenge appeared.");
 
-    if (await challenge.$(".rc-doscaptcha-header")) {
+    if (await challenge.$(".rc-doscaptcha-header").catch(() => null)) {
       return result(
         "failed",
         round - 1,
@@ -183,55 +235,103 @@ async function solveRecaptchaV2(
       );
     }
 
-    const grid = await challenge
-      .waitForSelector("#rc-imageselect-target table", { timeout: 10_000 })
-      .catch(() => null);
-    if (!grid)
-      return result(
-        "failed",
-        round - 1,
-        "This challenge type (for example audio) is not supported.",
-      );
+    try {
+      const grid = await challenge
+        .waitForSelector("#rc-imageselect-target table", { timeout: 10_000 })
+        .catch(() => null);
+      if (!grid)
+        return result(
+          "failed",
+          round - 1,
+          "This challenge type (for example audio) is not supported.",
+        );
 
-    const instruction = await challenge
-      .$eval(".rc-imageselect-instructions", (el) =>
-        (el as HTMLElement).innerText.replace(/\s+/g, " ").trim(),
-      )
-      .catch(() => "");
-    const dynamic = /once there are none left/i.test(instruction);
+      const instruction = await challenge
+        .$eval(".rc-imageselect-instructions", (el) =>
+          (el as HTMLElement).innerText.replace(/\s+/g, " ").trim(),
+        )
+        .catch(() => "");
+      const dynamic = /once there are none left/i.test(instruction);
+      const target =
+        instruction.match(/with\s+(?:a\s+|an\s+)?(.+?)(?:\s+(?:click|if)\b|[.]|$)/i)?.[1]?.trim() ||
+        "the object named in the task";
+      let lastClicked: number[] = [];
 
-    // Up to 5 passes on the same grid: a "none left" challenge replaces the tiles you click.
-    for (let pass = 0; pass < (dynamic ? 5 : 1); pass++) {
-      const tiles = await challenge.$$("#rc-imageselect-target td");
-      const cols = await challenge.$$eval(
-        "#rc-imageselect-target tr:first-child td",
-        (tds) => tds.length,
-      );
-      const rows = Math.max(1, Math.round(tiles.length / Math.max(1, cols)));
-      if (pass > 0) await sleep(4_500); // new tiles fade in
-      const shot = (await grid.screenshot({ encoding: "base64" })) as string;
-      const picks = parseTiles(
-        await ask(
-          `This image is a ${rows} by ${cols} grid of picture tiles from a CAPTCHA, numbered 1 to ${tiles.length} ` +
-            `left to right, top to bottom. The task is: "${instruction}". ` +
-            `Which tiles contain it, even partly? Reply only with JSON like {"tiles":[1,5,9]}, or {"tiles":[]} if none.`,
-          shot,
-        ),
-        tiles.length,
-      );
-      if (picks.length === 0) break;
-      for (const n of picks) {
-        await tiles[n - 1]?.click().catch(() => {});
-        await jitter(250, 700);
+      // Up to 5 passes on the same grid: a "none left" challenge replaces the tiles you click.
+      for (let pass = 0; pass < (dynamic ? 5 : 1); pass++) {
+        if (pass > 0) await sleep(4_500); // new tiles fade in
+        const tiles = await challenge.$$("#rc-imageselect-target td");
+        const cols = await challenge.$$eval(
+          "#rc-imageselect-target tr:first-child td",
+          (tds) => tds.length,
+        );
+        const rows = Math.max(1, Math.round(tiles.length / Math.max(1, cols)));
+        // Ask about one tile at a time: small vision models are far better at "is there a
+        // bicycle in this picture?" than at naming positions in a whole grid. On a "none
+        // left" round, only the tiles clicked last pass have new pictures to check.
+        const toCheck = pass === 0 ? tiles.map((_, i) => i + 1) : lastClicked;
+        const picks: number[] = [];
+        for (const n of toCheck) {
+          const tile = tiles[n - 1];
+          if (!tile) continue;
+          const shot = await shrunkShot(page, tile, options.maxImagePx);
+          const reply = await ask(
+            `This picture is one tile of an image CAPTCHA. The task is: "${instruction}". ` +
+              `Does this picture show ${target}, even partly? Answer only yes or no.`,
+            shot,
+          );
+          if (/^\s*yes\b/i.test(reply)) picks.push(n);
+        }
+        lastClicked = picks;
+        if (debug)
+          console.log(
+            `[captcha] round ${round} pass ${pass}: ${rows}x${cols} "${instruction}" -> model picked ${JSON.stringify(
+              picks,
+            )}`,
+          );
+        if (picks.length === 0) break;
+        for (const n of picks) {
+          await tiles[n - 1]?.click().catch(() => {});
+          await jitter(250, 700);
+        }
+        if (debug) {
+          const selected = await challenge
+            .$$eval("#rc-imageselect-target td", (tds) =>
+              tds
+                .map((td, i) => (td.classList.contains("rc-imageselect-tileselected") ? i + 1 : 0))
+                .filter(Boolean),
+            )
+            .catch(() => []);
+          console.log(`[captcha]   tiles now selected on the page: ${JSON.stringify(selected)}`);
+        }
+        if (!dynamic) break;
       }
-      if (!dynamic) break;
-    }
 
-    await jitter(400, 900);
-    await challenge.click("#recaptcha-verify-button").catch(() => {});
-    await sleep(2_500);
+      await jitter(400, 900);
+      await challenge.click("#recaptcha-verify-button").catch(() => {});
+      await sleep(2_500);
+      if (debug) {
+        const msg = await challenge
+          .$$eval(
+            ".rc-imageselect-error-select-more, .rc-imageselect-incorrect-response, .rc-imageselect-error-dynamic-more, .rc-imageselect-error-select-something",
+            (els) =>
+              els
+                .filter((e) => (e as HTMLElement).offsetParent !== null)
+                .map((e) => (e as HTMLElement).innerText.trim()),
+          )
+          .catch(() => []);
+        console.log(`[captcha]   after Verify: ${msg.length ? msg.join(" | ") : "no error shown"}`);
+      }
+    } catch (err) {
+      lastError = (err as Error).message;
+      await sleep(1_000);
+    }
 
     if (await anchorChecked(anchor)) return result("solved", round, `Solved in ${round} round(s).`);
   }
-  return result("failed", options.maxRounds, `Not solved after ${options.maxRounds} rounds.`);
+  return result(
+    "failed",
+    options.maxRounds,
+    `Not solved after ${options.maxRounds} rounds.${lastError ? ` Last error: ${lastError}` : ""}`,
+  );
 }

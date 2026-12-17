@@ -24,7 +24,8 @@ const resultSchema = {
  * Off unless CAPTCHA_SOLVER_ENABLED=true.
  */
 async function routes(server: FastifyInstance) {
-  const ask = createVlmClient(vlmConfigFromEnv());
+  const vlm = vlmConfigFromEnv();
+  const ask = createVlmClient(vlm);
 
   server.get(
     "/captcha/detect",
@@ -72,6 +73,7 @@ async function routes(server: FastifyInstance) {
           const result = await solveCaptcha(page, ask, {
             maxRounds: request.body?.maxRounds ?? 5,
             submit: request.body?.submit ?? false,
+            maxImagePx: vlm.maxImagePx,
           });
           return reply.send(result);
         } catch (err) {

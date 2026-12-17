@@ -28,6 +28,9 @@ services:
       - CAPTCHA_VLM_API_KEY=${CAPTCHA_VLM_API_KEY:-}
       # How long to wait for one model answer; raise it when the model runs on CPU.
       - CAPTCHA_VLM_TIMEOUT_MS=${CAPTCHA_VLM_TIMEOUT_MS:-60000}
+      # Short answers and small images keep CPU-only models fast.
+      - CAPTCHA_VLM_MAX_TOKENS=${CAPTCHA_VLM_MAX_TOKENS:-40}
+      - CAPTCHA_VLM_MAX_IMAGE_PX=${CAPTCHA_VLM_MAX_IMAGE_PX:-336}
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:3000/v1/health"]
       interval: 10s
@@ -36,7 +39,12 @@ services:
       start_period: 30s
 
   ui:
-    image: ghcr.io/steel-dev/steel-browser-ui:latest
+    # Built from this fork so it matches the API built here (the published :latest
+    # UI image can expect API routes this API does not have, e.g. the live view).
+    build:
+      context: .
+      dockerfile: ./ui/Dockerfile
+    image: steel-browser-ui:fork
     expose:
       - "80"
     environment:
@@ -73,6 +81,11 @@ services:
     profiles: ["captcha"]
     expose:
       - "11434"
+    environment:
+      # Keep the model in memory: reloading it takes a minute or more on CPU.
+      - OLLAMA_KEEP_ALIVE=${OLLAMA_KEEP_ALIVE:--1}
+      # One answer at a time, using all of this service's CPUs.
+      - OLLAMA_NUM_PARALLEL=1
     volumes:
       - ollama:/root/.ollama
     restart: unless-stopped

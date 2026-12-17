@@ -9,6 +9,10 @@ export interface VlmConfig {
   model: string;
   apiKey?: string;
   timeoutMs: number;
+  /** Most tokens the model may reply with; answers are short JSON or a few characters. */
+  maxTokens: number;
+  /** Screenshots are scaled down so their longest side is at most this many pixels. */
+  maxImagePx: number;
 }
 
 export function vlmConfigFromEnv(env: NodeJS.ProcessEnv = process.env): VlmConfig {
@@ -17,6 +21,8 @@ export function vlmConfigFromEnv(env: NodeJS.ProcessEnv = process.env): VlmConfi
     model: env.CAPTCHA_VLM_MODEL || "qwen2.5vl:7b",
     apiKey: env.CAPTCHA_VLM_API_KEY || undefined,
     timeoutMs: Number(env.CAPTCHA_VLM_TIMEOUT_MS || 60_000),
+    maxTokens: Number(env.CAPTCHA_VLM_MAX_TOKENS || 40),
+    maxImagePx: Number(env.CAPTCHA_VLM_MAX_IMAGE_PX || 336),
   };
 }
 
@@ -34,7 +40,7 @@ export function createVlmClient(config: VlmConfig): AskVision {
       body: JSON.stringify({
         model: config.model,
         temperature: 0,
-        max_tokens: 200,
+        max_tokens: config.maxTokens,
         messages: [
           {
             role: "user",
