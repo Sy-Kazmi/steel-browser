@@ -65,6 +65,26 @@ curl -H "Steel-Api-Key: $KEY" -H "Content-Type: application/json" \
 A typical agent loop: navigate, call `/v1/captcha/detect`, and if it is not `none`, call
 `/v1/captcha/solve` before carrying on.
 
+## Mouse movement
+
+By default the solver clicks the way Puppeteer does: the pointer jumps straight to the middle
+of the element. Set `CAPTCHA_IRREGULAR_MOUSE=true` in `.env` and it instead moves along a curved,
+uneven path (eased speed, a little shake, an occasional small overshoot) to a random spot inside
+the element, pauses, then presses. It applies to every click the solver makes: the reCAPTCHA
+checkbox, picture tiles, the Verify button and the text answer box. It does not change what
+the solver can solve, only how the pointer travels. Rebuild with `docker compose up -d --build api`
+after changing it.
+
+### Random text highlight
+
+Set `RANDOM_TEXT_HIGHLIGHT=true` and, before its first click, the solver drags the mouse across one
+to four random neighbouring words of body text on the page, then pauses a moment as if reading
+them. It only picks plain text from paragraphs, headings, list items and quotes that is fully on
+screen and not covered by anything. It never touches links, buttons, form fields, the CAPTCHA
+itself or text with selection turned off, and does nothing if the page has no such text. It runs
+once per solve, before any challenge is open: reCAPTCHA closes an open image challenge when you
+click outside it, so it never runs between rounds.
+
 ## Use responsibly
 
 Only use the solver on sites you own or are allowed to automate. Many sites' terms forbid

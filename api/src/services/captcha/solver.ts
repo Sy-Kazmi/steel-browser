@@ -1,4 +1,5 @@
 import type { ElementHandle, Frame, Page } from "puppeteer-core";
+import { highlightRandomText, irregularClick } from "./mouse.js";
 import { parseText, type AskVision } from "./vlm.js";
 
 export type CaptchaKind = "recaptcha_v2" | "hcaptcha" | "turnstile" | "text" | "none";
@@ -24,6 +25,27 @@ export interface SolveResult {
 const debug = process.env.CAPTCHA_DEBUG === "true" || process.env.CAPTCHA_DEBUG === "1";
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const jitter = (min: number, max: number) => sleep(min + Math.random() * (max - min));
+
+const irregularMouse =
+  process.env.CAPTCHA_IRREGULAR_MOUSE === "true" || process.env.CAPTCHA_IRREGULAR_MOUSE === "1";
+
+/**
+ * Click an element. With CAPTCHA_IRREGULAR_MOUSE on, the mouse travels a curved, uneven path to a
+ * random spot in the element; otherwise Puppeteer jumps straight to its centre.
+ */
+const clickEl = (page: Page, el: ElementHandle<Element>, options?: { clickCount?: number }) =>
+  irregularMouse ? irregularClick(page, el, options) : el.click(options);
+
+const randomTextHighlight =
+  process.env.RANDOM_TEXT_HIGHLIGHT === "true" || process.env.RANDOM_TEXT_HIGHLIGHT === "1";
+
+/**
+ * With RANDOM_TEXT_HIGHLIGHT on, select a few random words of page text before the first click.
+ * Only called while no challenge is open, because clicking outside one closes it.
+ */
+const maybeHighlightText = async (page: Page) => {
+  if (randomTextHighlight) await highlightRandomText(page).catch(() => false);
+};
 
 const isRecaptchaAnchor = (f: Frame) => /\/recaptcha\/(api2|enterprise)\/anchor/.test(f.url());
 const isRecaptchaChallenge = (f: Frame) => /\/recaptcha\/(api2|enterprise)\/bframe/.test(f.url());
@@ -166,7 +188,8 @@ async function solveTextCaptcha(
       message: "The vision model could not read the image.",
     };
   }
-  await input.click({ clickCount: 3 });
+  await maybeHighlightText(page);
+  await clickEl(page, input, { clickCount: 3 });
   await input.type(answer, { delay: 60 + Math.random() * 60 });
   if (options.submit) await input.press("Enter");
   return {
@@ -207,8 +230,9 @@ async function solveRecaptchaV2(
       .waitForSelector("#recaptcha-anchor", { timeout: 10_000 })
       .catch(() => null);
     if (!box) return result("failed", 0, "Could not reach the reCAPTCHA checkbox.");
+    await maybeHighlightText(page);
     await jitter(300, 900);
-    await box.click();
+    await clickEl(page, box);
     await sleep(2_500);
   }
   if (await anchorChecked(anchor)) return result("solved", 0, "Passed on the checkbox alone.");
@@ -218,7 +242,8 @@ async function solveRecaptchaV2(
     // A slow model can outlive a challenge: Google then expires it or swaps in a new
     // one. Re-find the challenge every round and carry on after a failed step.
     if (await anchor.$(".recaptcha-checkbox-expired").catch(() => null)) {
-      await anchor.click("#recaptcha-anchor").catch(() => {});
+      const checkbox = await anchor.$("#recaptcha-anchor").catch(() => null);
+      if (checkbox) await clickEl(page, checkbox).catch(() => {});
       await sleep(2_500);
       if (await anchorChecked(anchor))
         return result("solved", round - 1, "Passed on the checkbox after the challenge expired.");
@@ -291,7 +316,8 @@ async function solveRecaptchaV2(
           );
         if (picks.length === 0) break;
         for (const n of picks) {
-          await tiles[n - 1]?.click().catch(() => {});
+          const tile = tiles[n - 1];
+          if (tile) await clickEl(page, tile).catch(() => {});
           await jitter(250, 700);
         }
         if (debug) {
@@ -308,7 +334,8 @@ async function solveRecaptchaV2(
       }
 
       await jitter(400, 900);
-      await challenge.click("#recaptcha-verify-button").catch(() => {});
+      const verify = await challenge.$("#recaptcha-verify-button").catch(() => null);
+      if (verify) await clickEl(page, verify).catch(() => {});
       await sleep(2_500);
       if (debug) {
         const msg = await challenge

@@ -31,6 +31,10 @@ services:
       # Short answers and small images keep CPU-only models fast.
       - CAPTCHA_VLM_MAX_TOKENS=${CAPTCHA_VLM_MAX_TOKENS:-40}
       - CAPTCHA_VLM_MAX_IMAGE_PX=${CAPTCHA_VLM_MAX_IMAGE_PX:-336}
+      # Move the mouse along a curved, uneven path when the solver clicks.
+      - CAPTCHA_IRREGULAR_MOUSE=${CAPTCHA_IRREGULAR_MOUSE:-false}
+      # Select a few random words of page text before the solver's first click.
+      - RANDOM_TEXT_HIGHLIGHT=${RANDOM_TEXT_HIGHLIGHT:-false}
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:3000/v1/health"]
       interval: 10s
