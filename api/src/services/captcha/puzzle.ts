@@ -8,6 +8,7 @@
  * stops on checks that judge the visitor instead of an answer (press and hold, Turnstile).
  */
 import type { Page } from "puppeteer-core";
+import { changedColumns, changedRows, decodePng, snapToEdges, type Gray } from "./pixels.js";
 import type { AskVision } from "./vlm.js";
 
 export type Point = [number, number];
@@ -148,8 +149,8 @@ export async function findPuzzle(page: Page): Promise<Box | null> {
   return (await page.evaluate(FIND_PUZZLE).catch(() => null)) as Box | null;
 }
 
-async function shoot(page: Page, box: Box): Promise<string> {
-  const scale = Math.min(1, PUZZLE_IMAGE_PX / Math.max(box.width, box.height));
+async function shoot(page: Page, box: Box, zoom = 1): Promise<string> {
+  const scale = Math.min(zoom, PUZZLE_IMAGE_PX / Math.max(box.width, box.height));
   return (await page.screenshot({ encoding: "base64", clip: { ...box, scale } })) as string;
 }
 
@@ -176,7 +177,6 @@ const ANSWER_PROMPT =
 const FIELD_PROMPT = `Point to the center of the empty box where the answer is typed. Reply with only x,y. ${XY}`;
 const BUTTON_PROMPT = `Point to the center of the button that submits or verifies the answer. Reply with only x,y, or none if there is no such button. ${XY}`;
 const HANDLE_PROMPT = `Point to the center of the handle that must be dragged: the knob on the slider track, usually below the picture. If there is no track, point to the loose puzzle piece. Reply with only x,y. ${XY}`;
-const PIECE_PROMPT = `A loose puzzle piece with an outline lies on this picture. Point to its center. Reply with only x,y. ${XY}`;
 const HOLE_PROMPT = `Point to the center of the empty dark hole in the picture where the puzzle piece belongs. Reply with only x,y. ${XY}`;
 
 /** Everything one round needs: a question about what the puzzle looks like right now. */
@@ -205,51 +205,115 @@ async function matchingTiles(page: Page, ask: AskVision, grid: Grid, target: str
   return { picks, shots };
 }
 
+/** Center of the hole: a first look at the whole puzzle, then a closer one around it. */
+async function findHole(page: Page, ask: AskVision, box: Box, look: Look): Promise<Point | null> {
+  const rough = parsePoint(await look(HOLE_PROMPT));
+  if (!rough) return null;
+  const [x, y] = toPage(rough, box);
+  const size = Math.min(box.width, box.height, Math.max(120, box.width * 0.35));
+  const near: Box = {
+    x: Math.min(box.x + box.width - size, Math.max(box.x, x - size / 2)),
+    y: Math.min(box.y + box.height - size, Math.max(box.y, y - size / 2)),
+    width: size,
+    height: size,
+  };
+  const closer = parsePoint(
+    await ask(HOLE_PROMPT, await shoot(page, near, 4), { maxTokens: ANSWER_TOKENS }),
+  );
+  const [cx, cy] = closer ? toPage(closer, near) : [x, y];
+  // A closer look that lands far away has found something else.
+  return Math.abs(cx - x) < size / 4 ? [cx, cy] : [x, y];
+}
+
+/**
+ * Drag a slider so its piece lands in the hole. The model finds the handle and the hole;
+ * the piece is measured from which pixels change during two short test moves.
+ */
 async function dragIntoPlace(page: Page, ask: AskVision, box: Box, look: Look): Promise<boolean> {
   const handle = parsePoint(await look(HANDLE_PROMPT));
-  const hole = parsePoint(await look(HOLE_PROMPT));
+  const hole = await findHole(page, ask, box, look);
   if (!handle || !hole) return false;
-  const [handleX, y] = toPage(handle, box);
-  const holeX = toPage(hole, box)[0];
 
-  // Shown the whole picture, models mistake the hole for the piece, so show only the part
-  // left of the hole when looking for the piece.
-  const left: Box = { ...box, width: holeX - box.width * 0.07 - box.x };
-  if (left.width < 40) return false;
-  const pieceX = async () => {
-    const piece = parsePoint(
-      await ask(PIECE_PROMPT, await shoot(page, left), { maxTokens: ANSWER_TOKENS }),
-    );
-    return piece ? toPage(piece, left)[0] : null;
+  const picture = async (): Promise<Gray> =>
+    decodePng(Buffer.from(await shoot(page, box), "base64"));
+  const moveTo = async (x: number, y: number) => {
+    await page.mouse.move(Math.min(box.x + box.width, x), y, { steps: 10 });
+    await sleep(250);
   };
-  const restX = (await pieceX()) ?? handleX;
 
-  // Models point near the handle, not always on it. If nothing moved, try just beside it.
-  for (const nudge of [0, 0.04, 0.08, -0.04]) {
-    const startX = handleX + nudge * box.width;
-    const probe = (holeX - restX) * 0.6;
-    if (probe < 12) return false;
+  // Models point near the handle, not always on it: a little to the side, at the middle of
+  // the track, or at the piece above it. If nothing moves, try those places in turn.
+  const beside = ([x, y]: Point): Point[] => [
+    [x, y],
+    ...[0.04, 0.08, -0.04].map((n): Point => [x + n * box.width, y]),
+    ...[0.06, 0.1, 0.14].map((n): Point => [box.x + n * box.width, y]),
+  ];
+  const below: Box = { ...box, y: box.y + box.height * 0.65, height: box.height * 0.35 };
+  async function* places(): AsyncGenerator<Point> {
+    yield* beside(toPage(handle!, box));
+    const second = parsePoint(
+      await ask(HANDLE_PROMPT, await shoot(page, below, 2), { maxTokens: ANSWER_TOKENS }),
+    );
+    if (second) yield* beside(toPage(second, below));
+  }
+
+  for await (const [startX, y] of places()) {
+    const distance = hole[0] - startX;
+    if (distance < 20) continue;
     await page.mouse.move(startX, y);
-    const before = await shoot(page, box);
+    await sleep(100);
+    const rest = await picture();
+    const px = rest.width / box.width;
     await page.mouse.down();
     try {
-      await page.mouse.move(startX + probe, y, { steps: 10 });
-      await sleep(250);
-      if ((await shoot(page, box)) === before) continue;
+      const [step1, step2] = [distance * 0.25, distance * 0.5];
+      await moveTo(startX + step1, y);
+      const first = await picture();
+      const rows = changedRows(rest, first, (hole[1] - box.y) * px);
+      if (!rows) continue;
+      await moveTo(startX + step2, y);
+      const second = await picture();
 
-      // The piece rarely moves exactly as far as the handle, so measure how far it went.
-      const ratio = (((await pieceX()) ?? restX + probe) - restX) / probe;
-      // Outside this range the piece was misread; assume it moves with the handle.
-      const travel = (holeX - restX) / (ratio > 0.4 && ratio < 1.6 ? ratio : 1);
-      if (debug) {
-        console.log(
-          `[captcha]   slider: piece ${restX.toFixed(0)}, hole ${holeX.toFixed(
-            0,
-          )}, ratio ${ratio.toFixed(2)}, dragging ${travel.toFixed(0)}px`,
-        );
+      const a = changedColumns(rest, first, rows);
+      const b = changedColumns(rest, second, rows);
+      const c = changedColumns(first, second, rows);
+      let travel = distance;
+      if (a && b && c) {
+        const width = a.to - c.from; // right edge after the first move - its left edge there
+        const ratio = (b.to - a.to) / ((step2 - step1) * px);
+        if (width > 8 && width < rest.width / 2 && ratio > 0.3 && ratio < 3) {
+          const estimate = (hole[0] - box.x) * px - width / 2;
+          // Only the middle rows: a round hole has upright edges nowhere else.
+          const middle = (rows.from + rows.to) / 2;
+          const reach = Math.max(2, (rows.to - rows.from) * 0.2);
+          const holeLeft = snapToEdges(
+            rest,
+            { from: Math.round(middle - reach), to: Math.round(middle + reach) },
+            estimate,
+            width,
+            12 * px,
+          );
+          travel = (holeLeft - a.from) / ratio / px;
+          if (debug) {
+            console.log(
+              `[captcha]   slider: piece ${a.from}+${width}, hole at ${estimate.toFixed(
+                0,
+              )} -> ${holeLeft}, ratio ${ratio.toFixed(2)}, dragging ${travel.toFixed(0)}px`,
+            );
+          }
+          // Check where the piece landed and correct it before letting go.
+          for (let i = 0; i < 2; i++) {
+            await moveTo(startX + travel, y);
+            const landed = changedColumns(rest, await picture(), rows);
+            const off = landed ? holeLeft + width - landed.to : 0;
+            // A big difference means the piece blends in with the hole; trust the sum.
+            if (Math.abs(off) < 1.5 || Math.abs(off) > 12 * px) break;
+            if (debug) console.log(`[captcha]   slider: ${off}px short, correcting`);
+            travel += off / ratio / px;
+          }
+        }
       }
-      await page.mouse.move(Math.min(box.x + box.width, startX + travel), y, { steps: 10 });
-      await sleep(250);
+      await moveTo(startX + travel, y);
       return true;
     } finally {
       await page.mouse.up();

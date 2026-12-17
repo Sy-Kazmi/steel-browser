@@ -70,7 +70,8 @@ A typical agent loop: navigate, call `/v1/captcha/detect`, and if it is not `non
 
 For a puzzle with no dedicated solver, the model is asked what kind it is (grid of pictures,
 places to click, slider, typed answer), then one small question at a time. The solver acts,
-looks again, and repeats for up to `maxRounds` rounds. Sliders are the least reliable.
+looks again, and repeats for up to `maxRounds` rounds. For sliders, the model only finds the
+handle and the hole; two short test moves then show exactly how the piece follows the handle.
 
 - It runs only on the domains in `CAPTCHA_PUZZLE_DOMAINS` (subdomains included). Empty means
   off; anywhere else the result is `not_allowed`.
