@@ -32,7 +32,7 @@ describe("vlmConfigFromEnv", () => {
   it("defaults to a local Ollama", () => {
     expect(vlmConfigFromEnv({})).toMatchObject({
       url: "http://ollama:11434/v1",
-      model: "qwen2.5vl:7b",
+      model: "qwen3-vl:8b-instruct",
     });
   });
   it("trims a trailing slash", () => {
