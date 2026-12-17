@@ -12,7 +12,7 @@ CAPTCHA images are sent to a third-party solving service.
 | Text in an image (distorted letters and digits next to an answer box) | Yes | The model reads the characters; they are typed into the box. |
 | reCAPTCHA v2 ("I'm not a robot" + picture grid) | Yes | Ticks the box; for each picture round the model picks the matching tiles, then Verify. Handles "click until none are left" rounds. |
 | GeeTest v3/v4 sliders, MTCaptcha, click-in-order, rotate, hCaptcha pictures, other visual puzzles | On approved domains | The generic puzzle solver below. |
-| Friendly Captcha, ALTCHA (`proof_of_work`) | Waits | Nothing to answer: the browser does a calculation. The solver waits up to two minutes for it. |
+| Friendly Captcha, ALTCHA (`proof_of_work`) | Yes | Clicks the widget to start it (both wait for a click), then waits up to two minutes for the browser's calculation. If ALTCHA asks for a code from an image, the model reads it, types it and presses Verify. |
 | Press and hold | No | Detected as `press_and_hold` and reported as `unsupported`; it judges the visitor, not an answer. |
 | Cloudflare Turnstile, reCAPTCHA v3 and invisible (`recaptcha_invisible`) | No | These score the browser and its behaviour; there is no picture for a model to answer. If an invisible reCAPTCHA opens a picture challenge, call solve again and it is handled as v2. |
 
@@ -66,6 +66,21 @@ curl -H "Steel-Api-Key: $KEY" -H "Content-Type: application/json" \
 
 A typical agent loop: navigate, call `/v1/captcha/detect`, and if it is not `none`, call
 `/v1/captcha/solve` before carrying on.
+
+## Friendly Captcha and ALTCHA
+
+Both make the browser do a calculation, and most sites only start it when the visitor clicks
+the widget (ALTCHA's "I'm not a robot" box, Friendly Captcha's "I am human" box). The solver
+clicks it, then waits for the answer to appear in the form.
+
+ALTCHA can follow the calculation with a code challenge: an image of characters, an answer box
+and a Verify button. The solver sends the image to the model, types the reading and presses
+Verify. A wrong code makes ALTCHA show an error; the solver starts it again and gets a new code,
+up to `maxRounds` codes. ALTCHA is judged by the widget's own state (`verified`), because its
+hidden field is filled before the code is checked.
+
+To try it: open https://playground.altcha.org, turn on `mockCodeChallenge` on the Challenge
+tab (the code is always 74539) and call solve.
 
 ## Mouse movement
 

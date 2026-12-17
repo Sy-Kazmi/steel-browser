@@ -42,6 +42,10 @@ export interface SolveResult {
   message: string;
 }
 
+const TEXT_PROMPT =
+  "This image is a CAPTCHA. Read the characters exactly as shown, keeping upper and lower case. " +
+  "Reply with only the characters, with no spaces, quotes or explanation.";
+
 const debug = process.env.CAPTCHA_DEBUG === "true" || process.env.CAPTCHA_DEBUG === "1";
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const jitter = (min: number, max: number) => sleep(min + Math.random() * (max - min));
@@ -92,18 +96,157 @@ async function openChallenge(page: Page): Promise<Frame | null> {
   return null;
 }
 
-/** Widgets that make the browser do a calculation; "done" once their answer is in the form. */
+/**
+ * Widgets that make the browser do a calculation (Friendly Captcha, ALTCHA). Most only start
+ * once the visitor clicks them, and ALTCHA can then ask for a code from an image.
+ * Returns null when there is no such widget, otherwise its state:
+ * idle (needs a click), working, code (ALTCHA code challenge open), done or error.
+ */
 const PROOF_OF_WORK = `(() => {
-  const shown = [...document.querySelectorAll(".frc-captcha, altcha-widget")].filter((el) => {
-    const r = el.getBoundingClientRect(); return r.width >= 100 && r.height >= 30; });
-  if (!shown.length) return null;
-  const values = [...document.querySelectorAll("[name='frc-captcha-response'], [name='frc-captcha-solution'], [name='altcha']")].map((el) => el.value || "");
-  return values.some((v) => v.length > 40 && !v.startsWith(".")) ? "done" : "working";
+  const big = (el) => { const r = el.getBoundingClientRect(); return r.width >= 100 && r.height >= 30; };
+  // ALTCHA keeps its own state; its hidden field is filled before a code challenge is passed.
+  const altcha = [...document.querySelectorAll("altcha-widget")].filter(big);
+  if (altcha.length) {
+    const states = altcha.map((w) => (w.querySelector("[data-state]") || w).getAttribute("data-state") || "");
+    if (states.includes("code")) return "code";
+    if (states.includes("verified")) return "done";
+    if (states.includes("verifying")) return "working";
+    if (states.some((s) => s === "error" || s === "expired")) return "error";
+    const value = (document.querySelector("[name='altcha']") || {}).value || "";
+    return value.length > 40 && !states.some(Boolean) ? "done" : "idle";
+  }
+  const frc = [...document.querySelectorAll(".frc-captcha")].filter(big);
+  if (!frc.length) return null;
+  const values = [...document.querySelectorAll("[name='frc-captcha-response'], [name='frc-captcha-solution']")].map((el) => el.value || "");
+  if (values.some((v) => v.length > 40 && !v.startsWith("."))) return "done";
+  // Friendly Captcha marks unfinished values with a leading dot: ".UNACTIVATED" (version 2) or
+  // ".UNSTARTED" (version 1) before a click, ".FETCHING" and the like while it works.
+  if (values.some((v) => /^\\.(UN[A-Z]*)?$/i.test(v)) || values.every((v) => !v)) return "idle";
+  if (values.some((v) => /^\\.(ERROR|EXPIRED)/i.test(v))) return "error";
+  return "working";
 })()`;
 
-async function proofOfWork(page: Page): Promise<"done" | "working" | null> {
+type ProofOfWorkState = "idle" | "working" | "code" | "done" | "error";
+
+async function proofOfWork(page: Page): Promise<ProofOfWorkState | null> {
   const state = await page.evaluate(PROOF_OF_WORK).catch(() => null);
-  return state === "done" || state === "working" ? state : null;
+  return ["idle", "working", "code", "done", "error"].includes(state as string)
+    ? (state as ProofOfWorkState)
+    : null;
+}
+
+/** Where to click to start the widget: ALTCHA's checkbox or switch, Friendly Captcha's box. */
+const START_POINT = `(() => {
+  const center = (r) => [r.left + r.width / 2, r.top + r.height / 2];
+  for (const w of document.querySelectorAll("altcha-widget")) {
+    const box = w.querySelector("input[type=checkbox]");
+    if (box && !box.checked) { box.scrollIntoView({ block: "center" }); return center(box.getBoundingClientRect()); }
+  }
+  for (const w of document.querySelectorAll(".frc-captcha")) {
+    w.scrollIntoView({ block: "center" });
+    const button = w.querySelector("button.frc-button, button");
+    if (button) return center(button.getBoundingClientRect());
+    // Version 2 draws the widget in an iframe: its checkbox sits at the left edge.
+    const r = w.getBoundingClientRect();
+    return [r.left + Math.min(30, r.width / 4), r.top + r.height / 2];
+  }
+  return null;
+})()`;
+
+async function startProofOfWork(page: Page): Promise<boolean> {
+  const point = (await page.evaluate(START_POINT).catch(() => null)) as [number, number] | null;
+  if (!point) return false;
+  await sleep(300);
+  await page.mouse.click(point[0], point[1]);
+  return true;
+}
+
+const ALTCHA_CODE = "altcha-widget .altcha-code-challenge";
+
+/** ALTCHA's code challenge: read the code in the image, type it, press Verify. */
+async function answerAltchaCode(
+  page: Page,
+  ask: AskVision,
+  options: SolveOptions,
+): Promise<boolean> {
+  const img = await page.$(`${ALTCHA_CODE} img`);
+  const input = await page.$(`${ALTCHA_CODE} input:not([type=hidden])`);
+  if (!img || !input) return false;
+  const answer = parseText(await ask(TEXT_PROMPT, await shrunkShot(page, img, options.maxImagePx)));
+  if (debug) console.log(`[captcha] altcha code -> model answered "${answer}"`);
+  if (!answer) {
+    // Unreadable: ask for another picture instead of guessing.
+    const fresh = await page.$(
+      `${ALTCHA_CODE} button[aria-label*="new" i], ${ALTCHA_CODE} button[title*="new" i]`,
+    );
+    if (fresh) await fresh.click().catch(() => {});
+    return false;
+  }
+  await input.click({ clickCount: 3 });
+  await input.type(answer, { delay: 60 + Math.random() * 60 });
+  const verify = await page.$(`${ALTCHA_CODE} button[type=submit]`);
+  if (verify) await verify.click();
+  else await input.press("Enter");
+  return true;
+}
+
+/**
+ * Friendly Captcha and ALTCHA: click to start if needed, answer ALTCHA's code challenge with the
+ * vision model when one appears, and wait up to two minutes for the widget to finish.
+ */
+async function solveProofOfWork(
+  page: Page,
+  ask: AskVision,
+  options: SolveOptions,
+): Promise<SolveResult> {
+  const result = (solved: boolean, rounds: number, message: string): SolveResult => ({
+    kind: "proof_of_work",
+    solved,
+    status: solved ? "solved" : "failed",
+    rounds,
+    message,
+  });
+  let rounds = 0;
+  let clicks = 0;
+  let lastClick = 0;
+  const started = Date.now();
+  while (Date.now() - started < 120_000) {
+    const state = await proofOfWork(page);
+    if (debug) console.log(`[captcha] proof of work: ${state}`);
+    if (state === "done") {
+      return result(
+        true,
+        rounds,
+        rounds
+          ? `Answered the code challenge in ${rounds} round(s).`
+          : "The widget finished its calculation.",
+      );
+    }
+    if (state === null) return result(false, rounds, "The widget disappeared before it finished.");
+    if (state === "code") {
+      if (rounds >= options.maxRounds) {
+        return result(false, rounds, `The code challenge was not passed in ${rounds} round(s).`);
+      }
+      rounds++;
+      await answerAltchaCode(page, ask, options);
+      await sleep(2_000);
+      continue;
+    }
+    // Idle widgets wait for a click; one that errored or never starts gets a few more tries.
+    // A widget still "working" after five seconds without a click may be waiting for one too.
+    const stuck =
+      state === "idle" || state === "error" || (clicks === 0 && Date.now() - started > 5_000);
+    // After a wrong code ALTCHA shows an error until it is started again.
+    const wait = state === "error" ? 3_000 : 10_000;
+    if (stuck && clicks < 3 && (clicks === 0 || Date.now() - lastClick > wait)) {
+      if (await startProofOfWork(page)) {
+        clicks++;
+        lastClick = Date.now();
+      }
+    }
+    await sleep(1_000);
+  }
+  return result(false, rounds, "The widget did not finish within two minutes.");
 }
 
 /** Some pages remove reCAPTCHA the moment it passes, which breaks off the last check. */
@@ -130,25 +273,6 @@ async function solveUntilItCloses(
         : "The reCAPTCHA closed. Check whether the page accepted it.",
     };
   }
-}
-
-/** Nothing to look at or click: the widget finishes by itself, so just wait for it. */
-async function waitForProofOfWork(page: Page): Promise<SolveResult> {
-  let state = await proofOfWork(page);
-  for (let i = 0; i < 120 && state === "working"; i++) {
-    await sleep(1_000);
-    state = await proofOfWork(page);
-  }
-  const solved = state === "done";
-  return {
-    kind: "proof_of_work",
-    solved,
-    status: solved ? "solved" : "failed",
-    rounds: 0,
-    message: solved
-      ? "The widget finished its calculation by itself."
-      : "The widget did not finish within two minutes.",
-  };
 }
 
 export async function detectCaptcha(page: Page): Promise<CaptchaKind> {
@@ -187,7 +311,7 @@ export async function solveCaptcha(
         })),
       };
     case "proof_of_work":
-      return waitForProofOfWork(page);
+      return solveProofOfWork(page, ask, options);
     case "recaptcha_invisible":
       return {
         kind,
@@ -286,8 +410,7 @@ async function solveTextCaptcha(
   const answer = parseText(
     await ask(
       img
-        ? "This image is a CAPTCHA. Read the characters exactly as shown, keeping upper and lower case. " +
-            "Reply with only the characters, with no spaces, quotes or explanation."
+        ? TEXT_PROMPT
         : "This image shows a short question used as a CAPTCHA. Answer it with a single word or number only, no explanation.",
       shot,
     ),
