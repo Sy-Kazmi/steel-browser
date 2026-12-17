@@ -1,6 +1,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { quickAction } from "../commands/commands.guard.js";
 import { detectCaptcha, solveCaptcha } from "../../services/captcha/solver.js";
+import { parseDomains } from "../../services/captcha/puzzle.js";
 import { createVlmClient, vlmConfigFromEnv } from "../../services/captcha/vlm.js";
 
 interface SolveBody {
@@ -11,9 +12,25 @@ interface SolveBody {
 const resultSchema = {
   type: "object",
   properties: {
-    kind: { type: "string", enum: ["recaptcha_v2", "hcaptcha", "turnstile", "text", "none"] },
+    kind: {
+      type: "string",
+      enum: [
+        "recaptcha_v2",
+        "recaptcha_invisible",
+        "hcaptcha",
+        "turnstile",
+        "press_and_hold",
+        "proof_of_work",
+        "text",
+        "puzzle",
+        "none",
+      ],
+    },
     solved: { type: "boolean" },
-    status: { type: "string", enum: ["solved", "filled", "failed", "unsupported", "not_found"] },
+    status: {
+      type: "string",
+      enum: ["solved", "filled", "failed", "unsupported", "not_allowed", "not_found"],
+    },
     rounds: { type: "integer" },
     message: { type: "string" },
   },
@@ -26,6 +43,7 @@ const resultSchema = {
 async function routes(server: FastifyInstance) {
   const vlm = vlmConfigFromEnv();
   const ask = createVlmClient(vlm);
+  const puzzleDomains = parseDomains(process.env.CAPTCHA_PUZZLE_DOMAINS);
 
   server.get(
     "/captcha/detect",
@@ -53,7 +71,7 @@ async function routes(server: FastifyInstance) {
         operationId: "solveCaptcha",
         description:
           "Solve the CAPTCHA on the session's current page with the configured vision model. " +
-          "Handles reCAPTCHA v2 image grids and text-in-image CAPTCHAs.",
+          "Handles reCAPTCHA v2 image grids and text-in-image CAPTCHAs, and other visual puzzles on approved domains.",
         tags: ["Captcha"],
         summary: "Solve a CAPTCHA",
         body: {
@@ -74,6 +92,7 @@ async function routes(server: FastifyInstance) {
             maxRounds: request.body?.maxRounds ?? 5,
             submit: request.body?.submit ?? false,
             maxImagePx: vlm.maxImagePx,
+            puzzleDomains,
           });
           return reply.send(result);
         } catch (err) {

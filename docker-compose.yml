@@ -24,7 +24,7 @@ services:
       # CAPTCHA solver with a self-hosted vision model (see docs/captcha-solver.md)
       - CAPTCHA_SOLVER_ENABLED=${CAPTCHA_SOLVER_ENABLED:-false}
       - CAPTCHA_VLM_URL=${CAPTCHA_VLM_URL:-http://ollama:11434/v1}
-      - CAPTCHA_VLM_MODEL=${CAPTCHA_VLM_MODEL:-qwen2.5vl:7b}
+      - CAPTCHA_VLM_MODEL=${CAPTCHA_VLM_MODEL:-qwen3-vl:8b-instruct}
       - CAPTCHA_VLM_API_KEY=${CAPTCHA_VLM_API_KEY:-}
       # How long to wait for one model answer; raise it when the model runs on CPU.
       - CAPTCHA_VLM_TIMEOUT_MS=${CAPTCHA_VLM_TIMEOUT_MS:-60000}
@@ -35,6 +35,8 @@ services:
       - CAPTCHA_IRREGULAR_MOUSE=${CAPTCHA_IRREGULAR_MOUSE:-false}
       # Select a few random words of page text before the solver's first click.
       - RANDOM_TEXT_HIGHLIGHT=${RANDOM_TEXT_HIGHLIGHT:-false}
+      # Sites where the generic puzzle solver may run (empty = off).
+      - CAPTCHA_PUZZLE_DOMAINS=${CAPTCHA_PUZZLE_DOMAINS:-}
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:3000/v1/health"]
       interval: 10s
@@ -79,7 +81,7 @@ services:
 
   # Optional local vision model for the CAPTCHA solver:
   #   docker compose --profile captcha up -d
-  #   docker compose exec ollama ollama pull qwen2.5vl:7b
+  #   docker compose exec ollama ollama pull qwen3-vl:8b-instruct
   ollama:
     image: ollama/ollama:0.12.6
     profiles: ["captcha"]
