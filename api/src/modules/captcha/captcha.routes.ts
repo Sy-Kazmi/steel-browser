@@ -25,6 +25,7 @@ const resultSchema = {
         "press_and_hold",
         "proof_of_work",
         "text",
+        "mtcaptcha",
         "puzzle",
         "none",
       ],

@@ -11,7 +11,14 @@ import {
   successMessages,
 } from "./puzzle.js";
 import { parseText, type AskVision } from "./vlm.js";
-import { geetestV3State, solveGeetestV3, startHcaptcha } from "./widgets.js";
+import {
+  geetestV3State,
+  mtcaptchaFrame,
+  solveGeetestV3,
+  solveHcaptchaChallenge,
+  solveMtcaptcha,
+  startHcaptcha,
+} from "./widgets.js";
 
 export type CaptchaKind =
   | "recaptcha_v2"
@@ -21,6 +28,7 @@ export type CaptchaKind =
   | "press_and_hold"
   | "proof_of_work"
   | "text"
+  | "mtcaptcha"
   | "puzzle"
   | "none";
 
@@ -287,6 +295,7 @@ export async function detectCaptcha(page: Page): Promise<CaptchaKind> {
   if (frames.some((f) => /challenges\.cloudflare\.com/.test(f.url()))) return "turnstile";
   if (await proofOfWork(page)) return "proof_of_work";
   if (await isPressAndHold(page)) return "press_and_hold";
+  if (await mtcaptchaFrame(page)) return "mtcaptcha";
   if (await markTextCaptcha(page)) return "text";
   if (await findPuzzle(page)) return "puzzle";
   return "none";
@@ -303,6 +312,8 @@ export async function solveCaptcha(
       return solveUntilItCloses(page, ask, options);
     case "text":
       return solveTextCaptcha(page, ask, options);
+    case "mtcaptcha":
+      return { kind, ...(await solveMtcaptcha(page, ask, options.maxRounds)) };
     case "hcaptcha":
     case "puzzle": {
       const domains = options.puzzleDomains ?? [];
@@ -324,6 +335,8 @@ export async function solveCaptcha(
             message: "hCaptcha accepted the checkbox.",
           };
         }
+        const answered = await solveHcaptchaChallenge(page, ask, options.maxRounds);
+        if (answered) return { kind, ...answered };
       }
       return { kind, ...(await solvePuzzle(page, ask, puzzle)) };
     }

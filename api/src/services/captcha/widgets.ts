@@ -1,9 +1,11 @@
-import type { Page } from "puppeteer-core";
-import type { PuzzleResult } from "./puzzle.js";
+import type { ElementHandle, Frame, Page } from "puppeteer-core";
+import { clickAt, parsePoint, parsePoints, toPage, type Box, type PuzzleResult } from "./puzzle.js";
+import { decodePng } from "./pixels.js";
+import { parseText, type AskVision } from "./vlm.js";
 
 /**
- * Steps for widgets whose page structure is known, so nothing has to be guessed from a picture:
- * the hCaptcha checkbox and the GeeTest v3 slider. Page code is kept in strings so bundlers
+ * Steps for widgets whose page structure is known, so less has to be guessed from a picture:
+ * the hCaptcha checkbox and picture challenge, the GeeTest v3 slider and MTCaptcha. Page code is kept in strings so bundlers
  * cannot inject helpers that do not exist inside the page.
  */
 
@@ -36,6 +38,8 @@ export async function startHcaptcha(page: Page, waitMs = 10_000): Promise<Hcaptc
   const box = frame ? await frame.$("#checkbox").catch(() => null) : null;
   if (!box) return "none";
   await box.scrollIntoView().catch(() => undefined);
+  const at = await box.boundingBox().catch(() => null);
+  if (at) await hover(page, at.x + at.width / 2, at.y + at.height / 2);
   await box.click();
   for (const end = Date.now() + waitMs; Date.now() < end; ) {
     await sleep(500);
@@ -175,5 +179,304 @@ export async function solveGeetestV3(page: Page, maxRounds: number): Promise<Puz
     "failed",
     maxRounds,
     `GeeTest did not accept the slider after ${maxRounds} round(s). The piece was placed by its own pictures, so it most likely judged the drag itself.`,
+  );
+}
+
+const result = (status: PuzzleResult["status"], rounds: number, message: string): PuzzleResult => ({
+  solved: status === "solved",
+  status,
+  rounds,
+  message,
+});
+
+/** Visible part of an element (also inside a frame), in page pixels, or null. */
+async function boxOf(el: ElementHandle | null): Promise<Box | null> {
+  const box = el ? await el.boundingBox().catch(() => null) : null;
+  return box && box.width >= 10 && box.height >= 10 ? box : null;
+}
+
+// ── hCaptcha picture challenge ───────────────────────────────────────────────
+
+const XY = "Coordinates go from 0 to 1000, measured from the top left of the picture.";
+
+const isHcaptchaChallenge = (f: Frame) => /hcaptcha\.com\/captcha\/.*frame=challenge/.test(f.url());
+
+/** hCaptcha's own token: set once a challenge is passed. */
+const HCAPTCHA_TOKEN = `[...document.querySelectorAll("[name='h-captcha-response']")].some((el) => el.value)`;
+
+/** The open challenge: its frame, the instruction it shows, and where its picture is. */
+async function hcaptchaChallenge(
+  page: Page,
+): Promise<{ frame: Frame; prompt: string; picture: Box } | null> {
+  for (const frame of page.frames().filter(isHcaptchaChallenge)) {
+    const holder = await boxOf(await frame.frameElement().catch(() => null));
+    if (!holder || holder.height < 100) continue;
+    const prompt = (await frame
+      .evaluate(`(document.querySelector("#prompt-question, .prompt-text") || {}).innerText || ""`)
+      .catch(() => "")) as string;
+    // The picture is drawn on a canvas below the instruction (older versions: a grid of images).
+    const header = await boxOf(await frame.$(".challenge-header"));
+    const area =
+      (await boxOf(await frame.$(".challenge-view canvas"))) ??
+      (await boxOf(await frame.$(".challenge-view, .task-grid")));
+    if (!prompt.trim() || !area) continue;
+    const top = header ? Math.max(area.y, header.y + header.height) : area.y;
+    const picture = { x: area.x, y: top, width: area.width, height: area.y + area.height - top };
+    if (picture.height < 80) continue;
+    return { frame, prompt: prompt.trim().replace(/\s+/g, " "), picture };
+  }
+  return null;
+}
+
+/**
+ * Rest the pointer on a spot before pressing there. A press that comes with the pointer's
+ * first move into another site's frame can land at the wrong place inside it.
+ */
+async function hover(page: Page, x: number, y: number): Promise<void> {
+  await page.mouse.move(x - 4, y);
+  await page.mouse.move(x, y, { steps: 2 });
+  await sleep(100);
+}
+
+async function shot(page: Page, box: Box): Promise<string> {
+  const [left, top] = ((await page.evaluate("[window.scrollX, window.scrollY]")) as
+    | [number, number]
+    | null) ?? [0, 0];
+  const scale = Math.min(2, 1024 / Math.max(box.width, box.height));
+  return (await page.screenshot({
+    encoding: "base64",
+    captureBeyondViewport: false,
+    clip: { ...box, x: box.x + left, y: box.y + top, scale },
+  })) as string;
+}
+
+/** True when a screenshot is mostly one flat color, as a picture that has not been drawn yet is. */
+function looksBlank(png: string): boolean {
+  const { data } = decodePng(Buffer.from(png, "base64"));
+  let sum = 0;
+  let squares = 0;
+  for (const v of data) {
+    sum += v;
+    squares += v * v;
+  }
+  const mean = sum / data.length;
+  return squares / data.length - mean * mean < 100;
+}
+
+/** A screenshot of the box once the picture in it is drawn and has held still (up to 10 s). */
+async function steadyShot(page: Page, box: () => Promise<Box | null>): Promise<string | null> {
+  let last = "";
+  for (const end = Date.now() + 10_000; Date.now() < end; ) {
+    const area = await box();
+    const now = area ? await shot(page, area) : "";
+    if (now && now === last && !looksBlank(now)) return now;
+    last = now;
+    await sleep(600);
+  }
+  return null;
+}
+
+/**
+ * hCaptcha's picture challenge, after the checkbox. The instruction is read from the frame, so
+ * the model only has to find things in the picture: for "drag the matching piece into the gap",
+ * the gap and the piece that fits it; for anything else, the things to click. Then the frame's
+ * own button (Next / Verify / Skip) is pressed, and the next picture is answered the same way.
+ * Returns null when no challenge of this shape is open, so the caller can try the generic solver.
+ */
+export async function solveHcaptchaChallenge(
+  page: Page,
+  ask: AskVision,
+  maxRounds: number,
+): Promise<PuzzleResult | null> {
+  const token = async () => Boolean(await page.evaluate(HCAPTCHA_TOKEN).catch(() => false));
+  if (await token()) return result("solved", 0, "hCaptcha had already accepted this browser.");
+  if (!(await hcaptchaChallenge(page))) return null;
+
+  for (let round = 1; round <= maxRounds; round++) {
+    const open = await hcaptchaChallenge(page);
+    if (!open) {
+      return (await token())
+        ? result("solved", round - 1, `Solved in ${round - 1} round(s).`)
+        : result("failed", round - 1, "The hCaptcha challenge closed without a token.");
+    }
+    const { frame, prompt, picture } = open;
+    // The challenge opens before its picture is drawn, and after an answer the next one fades in.
+    const image = await steadyShot(
+      page,
+      async () => (await hcaptchaChallenge(page))?.picture ?? null,
+    );
+    if (!image) return result("failed", round - 1, "hCaptcha's picture did not load.");
+    const askAbout = async (shot: string, question: string) => {
+      const reply = await ask(question, shot, { maxTokens: 120 });
+      if (debug)
+        console.log(`[captcha]   hcaptcha: ${question.slice(0, 50)}... -> ${reply.slice(0, 100)}`);
+      return reply;
+    };
+    if (debug) console.log(`[captcha] hcaptcha round ${round}: "${prompt}"`);
+
+    if (/\b(drag|gap|piece)\b/i.test(prompt)) {
+      // "Drag the matching piece into the gap", "Drag each character to its matching character":
+      // the instruction says what goes where, so the model is asked for each end separately,
+      // and for "each" or "all" again after every drag until nothing is left to move.
+      const several = /\b(each|every|all)\b/i.test(prompt);
+      let picture_ = image;
+      let moved = 0;
+      for (let drag = 0; drag < (several ? 5 : 1); drag++) {
+        if (drag > 0) {
+          await sleep(800);
+          const next = await steadyShot(
+            page,
+            async () => (await hcaptchaChallenge(page))?.picture ?? null,
+          );
+          if (!next) break;
+          picture_ = next;
+        }
+        const piece = parsePoint(
+          await askAbout(
+            picture_,
+            `The instruction is: "${prompt}". Point to the center of the one thing that must be dragged ` +
+              `(for a missing piece, the loose piece that completes the picture)` +
+              (several
+                ? `; only one that is still beside the picture, or reply none if none is left`
+                : "") +
+              `. Reply with only x,y. ${XY}`,
+          ),
+        );
+        if (!piece) break;
+        const gap = parsePoint(
+          await askAbout(
+            picture_,
+            `The instruction is: "${prompt}". The thing at ${piece[0]},${piece[1]} is being dragged. ` +
+              `Point to the center of the place it must go (for a missing piece, the empty gap in the picture). ` +
+              `Reply with only x,y. ${XY}`,
+          ),
+        );
+        if (!gap) break;
+        const [fx, fy] = toPage(piece, picture);
+        const [tx, ty] = toPage(gap, picture);
+        await hover(page, fx, fy);
+        await page.mouse.down();
+        await page.mouse.move(tx, ty, { steps: 25 });
+        await sleep(200);
+        await page.mouse.up();
+        moved++;
+      }
+      if (!moved)
+        return result("failed", round - 1, "The model could not find what to drag or where to.");
+    } else {
+      const points = parsePoints(
+        await askAbout(
+          image,
+          `The instruction is: "${prompt}". Find each thing it asks for in this picture. ` +
+            `Reply with only the center points to click, in the order asked, as x,y; x,y. ${XY}`,
+        ),
+      );
+      if (!points.length) return result("failed", round - 1, "The model found nothing to click.");
+      for (const point of points) {
+        const [x, y] = toPage(point, picture);
+        await hover(page, x, y);
+        await clickAt(page, x, y);
+        await sleep(250);
+      }
+    }
+
+    await sleep(600);
+    const button = await frame.$(".button-submit");
+    if (button) await button.click().catch(() => undefined);
+    for (const end = Date.now() + 5_000; Date.now() < end; ) {
+      await sleep(500);
+      if (await token()) return result("solved", round, `Solved in ${round} round(s).`);
+    }
+  }
+  return result(
+    "failed",
+    maxRounds,
+    `hCaptcha did not accept the answers after ${maxRounds} round(s).`,
+  );
+}
+
+// ── MTCaptcha ────────────────────────────────────────────────────────────────
+
+const MTCAPTCHA_TOKEN = `[...document.querySelectorAll(".mtcaptcha-verifiedtoken, [name='mtcaptcha-verifiedtoken']")].some((el) => el.value)`;
+const MT_PROMPT =
+  "This image is a CAPTCHA. Read the characters exactly as shown, keeping upper and lower case. " +
+  "Reply with only the characters, with no spaces, quotes or explanation.";
+
+/** A short fingerprint of the picture MTCaptcha is showing (it is a data URL in the background). */
+const MT_IMAGE_SOURCE = `(() => {
+  const el = document.querySelector("[id^='mtcap-image']");
+  const url = el ? getComputedStyle(el).backgroundImage : "";
+  return url.length > 40 ? url.length + ":" + url.slice(-60) : "";
+})()`;
+
+/** MTCaptcha's frame, when one with a picture and an answer box is on the page. */
+export async function mtcaptchaFrame(page: Page): Promise<Frame | null> {
+  for (const frame of page.frames().filter((f) => /mtcaptcha\.com\//.test(f.url()))) {
+    if (
+      (await boxOf(await frame.$("[id^='mtcap-image']"))) &&
+      (await frame.$("[id^='mtcap-inputtext']"))
+    )
+      return frame;
+  }
+  return null;
+}
+
+/**
+ * MTCaptcha: a picture of characters and an answer box in its own frame. It checks the answer by
+ * itself once it is typed and fills its token on the page; a wrong answer brings a new picture.
+ */
+export async function solveMtcaptcha(
+  page: Page,
+  ask: AskVision,
+  maxRounds: number,
+): Promise<PuzzleResult> {
+  const token = async () => Boolean(await page.evaluate(MTCAPTCHA_TOKEN).catch(() => false));
+  if (await token()) return result("solved", 0, "MTCaptcha had already accepted this browser.");
+  let last = "";
+  for (let round = 1; round <= maxRounds; round++) {
+    const frame = await mtcaptchaFrame(page);
+    const image = await frame?.$("[id^='mtcap-image']");
+    const input = await frame?.$("[id^='mtcap-inputtext']");
+    if (!frame || !image || !input) {
+      return result("failed", round - 1, "MTCaptcha's picture was not found.");
+    }
+    // It shows a blank placeholder first, and a new picture a moment after a wrong answer:
+    // wait until the picture is new and has stayed the same for a second.
+    const source = async () =>
+      ((await frame.evaluate(MT_IMAGE_SOURCE).catch(() => "")) as string) || "";
+    let current = await source();
+    for (let since = Date.now(), end = Date.now() + 10_000; Date.now() < end; ) {
+      await sleep(300);
+      const now = await source();
+      if (now !== current) {
+        current = now;
+        since = Date.now();
+      } else if (now && now !== last && Date.now() - since >= 1_000) break;
+    }
+    last = current;
+    const picture = (await image.screenshot({ encoding: "base64" })) as string;
+    const answer = parseText(await ask(MT_PROMPT, picture));
+    if (debug) console.log(`[captcha] mtcaptcha round ${round}: model read "${answer}"`);
+    if (!answer) continue;
+    await input.click({ clickCount: 3 });
+    await input.type(answer, { delay: 40 });
+    // It checks on its own once enough characters are in; Enter covers versions that wait.
+    await sleep(800);
+    if (!(await token())) await input.press("Enter").catch(() => undefined);
+    for (const end = Date.now() + 4_000; Date.now() < end; ) {
+      if (await token()) return result("solved", round, `Solved in ${round} round(s).`);
+      await sleep(400);
+    }
+    if (debug) {
+      const said = await frame
+        .evaluate(`(document.querySelector("[id^='mtcap-msg-']") || {}).innerText`)
+        .catch(() => "");
+      console.log(`[captcha]   mtcaptcha says: ${String(said).slice(0, 80)}`);
+    }
+  }
+  return result(
+    "failed",
+    maxRounds,
+    `MTCaptcha did not accept the model's reading after ${maxRounds} round(s).`,
   );
 }

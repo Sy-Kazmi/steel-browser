@@ -1,7 +1,14 @@
 import puppeteer, { type Browser, type HTTPRequest, type Page } from "puppeteer-core";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { clickAt, findPuzzle } from "./puzzle.js";
-import { geetestV3State, solveGeetestV3, startHcaptcha } from "./widgets.js";
+import {
+  geetestV3State,
+  mtcaptchaFrame,
+  solveGeetestV3,
+  solveHcaptchaChallenge,
+  solveMtcaptcha,
+  startHcaptcha,
+} from "./widgets.js";
 
 // A stand-in for GeeTest v3, built from the real widget's markup: "Click to verify" opens a panel
 // with three canvases (background with the hole, without it, and the piece) and a slider button.
@@ -165,6 +172,156 @@ describe.skipIf(!chrome)("known widgets", () => {
 
     it("answers none when there is no hCaptcha", async () => {
       expect(await startHcaptcha(await open("<p>nothing</p>"), 500)).toBe("none");
+    });
+  });
+  // Stand-ins served from the widgets' own domains; requests are answered here, nothing leaves the machine.
+  const serve = async (routes: Record<string, string>) => {
+    const page = await browser.newPage();
+    await page.setViewport({ width: 1000, height: 800 });
+    await page.setRequestInterception(true);
+    page.on("request", (req: HTTPRequest) => {
+      const hit = Object.keys(routes).find((prefix) => req.url().startsWith(prefix));
+      return hit ? req.respond({ contentType: "text/html", body: routes[hit]! }) : req.abort();
+    });
+    await page.goto("https://site.example/", { waitUntil: "load" });
+    return page;
+  };
+
+  describe("MTCaptcha", () => {
+    const MT = "https://service.mtcaptcha.com/mtcv1/client/iframe.html";
+    const site = `<!doctype html><body>
+      <iframe src="${MT}" style="width:300px;height:180px;border:0"></iframe>
+      <input class="mtcaptcha-verifiedtoken" name="mtcaptcha-verifiedtoken" type="hidden" value="">
+      <script>addEventListener("message", (e) => { document.querySelector(".mtcaptcha-verifiedtoken").value = e.data; });</script></body>`;
+    // Each picture is a different drawing of characters; only "K7pQ" is right.
+    const frame = `<!doctype html><body style="margin:0">
+      <div id="mtcap-image-1" style="width:286px;height:75px"></div>
+      <input id="mtcap-inputtext-1" style="width:240px;height:30px">
+      <div id="mtcap-msg-1"></div>
+      <script>
+        let n = 0;
+        const draw = () => { n++; document.getElementById("mtcap-image-1").style.backgroundImage =
+          "url(\\"data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='286' height='75'><text x='20' y='50' font-size='40'>pic" + n + "</text></svg>\\")"; };
+        draw();
+        const box = document.getElementById("mtcap-inputtext-1");
+        box.addEventListener("input", () => {
+          if (box.value.length < 4) return;
+          if (box.value === "K7pQ") parent.postMessage("v1(token)", "*");
+          else { document.getElementById("mtcap-msg-1").innerText = "Incorrect"; box.value = ""; draw(); }
+        });
+      </script></body>`;
+
+    it("finds the widget and types the model's reading into its frame", async () => {
+      const page = await serve({ "https://site.example/": site, [MT]: frame });
+      expect(await mtcaptchaFrame(page)).not.toBeNull();
+      const result = await solveMtcaptcha(page, async () => "K7pQ", 2);
+      expect(result).toMatchObject({ solved: true, status: "solved", rounds: 1 });
+      expect(await page.evaluate("document.querySelector('.mtcaptcha-verifiedtoken').value")).toBe(
+        "v1(token)",
+      );
+    });
+
+    it("reads each new picture after a wrong answer", async () => {
+      const page = await serve({ "https://site.example/": site, [MT]: frame });
+      const shots = new Set<string>();
+      const replies = ["abcd", "K7pQ"];
+      const result = await solveMtcaptcha(
+        page,
+        async (_prompt, image) => {
+          shots.add(image);
+          return replies.shift() ?? "";
+        },
+        3,
+      );
+      expect(result).toMatchObject({ solved: true, rounds: 2 });
+      expect(shots.size).toBe(2);
+    });
+  });
+
+  describe("hCaptcha picture challenge", () => {
+    const FRAME = "https://newassets.hcaptcha.com/captcha/v1/test/static/hcaptcha.html";
+    const site = `<!doctype html><body style="margin:0">
+      <iframe src="${FRAME}#frame=challenge" style="position:absolute;left:20px;top:20px;width:520px;height:600px;border:0"></iframe>
+      <textarea name="h-captcha-response" style="display:none"></textarea>
+      <script>addEventListener("message", (e) => { document.querySelector("[name=h-captcha-response]").value = e.data; });</script></body>`;
+    // A 500x400 picture under the instruction. The target sits at 300,200 in the picture;
+    // the frame records where the mouse went down and came up, and the button checks them.
+    const challenge = (prompt: string) => `<!doctype html><body style="margin:0">
+      <div class="challenge-view">
+        <div class="challenge-header" style="height:100px"><h2 id="prompt-question">${prompt}</h2></div>
+        <canvas width="500" height="400" style="display:block"></canvas>
+      </div>
+      <div class="button-submit" style="width:80px;height:36px;background:#888">Verify</div>
+      <script>
+        const g = document.querySelector("canvas").getContext("2d");
+        for (let x = 0; x < 500; x += 20) for (let y = 0; y < 400; y += 20) {
+          g.fillStyle = "rgb(" + (x % 200 + 40) + "," + (y % 200 + 40) + ",150)"; g.fillRect(x, y, 20, 20);
+        }
+        g.fillStyle = "red"; g.fillRect(280, 180, 40, 40);
+        const at = (e) => { const r = document.querySelector("canvas").getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
+        const downs = [], ups = [];
+        addEventListener("mousedown", (e) => downs.push(at(e)));
+        addEventListener("mouseup", (e) => ups.push(at(e)));
+        const near = (p, x, y) => p && Math.abs(p[0] - x) < 6 && Math.abs(p[1] - y) < 6;
+        document.querySelector(".button-submit").addEventListener("click", () => {
+          const drag = /drag/i.test(${JSON.stringify(prompt)});
+          const ok = drag ? near(downs[0], 50, 50) && near(ups[0], 300, 200) : near(ups[0], 300, 200);
+          if (ok) parent.postMessage("P1_token", "*");
+        });
+      </script></body>`;
+
+    it("clicks what the instruction asks for, then presses the frame's button", async () => {
+      const page = await serve({
+        "https://site.example/": site,
+        [FRAME]: challenge("Please click on the red square"),
+      });
+      const prompts: string[] = [];
+      const result = await solveHcaptchaChallenge(
+        page,
+        async (prompt) => {
+          prompts.push(prompt);
+          return "600,500";
+        },
+        2,
+      );
+      expect(result).toMatchObject({ solved: true, status: "solved", rounds: 1 });
+      // The instruction is read from the frame and handed to the model.
+      expect(prompts[0]).toContain("Please click on the red square");
+    });
+
+    it("drags from the piece to where it belongs", async () => {
+      const page = await serve({
+        "https://site.example/": site,
+        [FRAME]: challenge("Drag the matching puzzle piece into the gap"),
+      });
+      const replies = ["100,125", "600,500"];
+      const result = await solveHcaptchaChallenge(page, async () => replies.shift() ?? "none", 1);
+      expect(result).toMatchObject({ solved: true, rounds: 1 });
+    });
+
+    it("drags one piece after another for each piece, until the model says none is left", async () => {
+      const page = await serve({
+        "https://site.example/": site,
+        [FRAME]: challenge("Drag each character to its matching character"),
+      });
+      const replies = ["100,125", "600,500", "none"];
+      const asked: string[] = [];
+      const result = await solveHcaptchaChallenge(
+        page,
+        async (prompt) => {
+          asked.push(prompt);
+          return replies.shift() ?? "none";
+        },
+        1,
+      );
+      expect(result).toMatchObject({ solved: true, rounds: 1 });
+      expect(asked).toHaveLength(3);
+    });
+
+    it("leaves pages without an open challenge to the generic solver", async () => {
+      expect(
+        await solveHcaptchaChallenge(await open("<p>nothing</p>"), async () => "", 1),
+      ).toBeNull();
     });
   });
 });
