@@ -37,6 +37,9 @@ services:
       - RANDOM_TEXT_HIGHLIGHT=${RANDOM_TEXT_HIGHLIGHT:-false}
       # Sites where the generic puzzle solver may run (empty = off).
       - CAPTCHA_PUZZLE_DOMAINS=${CAPTCHA_PUZZLE_DOMAINS:-}
+      # Solve CAPTCHAs as pages load in every session, and sites where that never happens.
+      - CAPTCHA_AUTO_SOLVE=${CAPTCHA_AUTO_SOLVE:-false}
+      - CAPTCHA_AUTO_SKIP_DOMAINS=${CAPTCHA_AUTO_SKIP_DOMAINS:-}
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:3000/v1/health"]
       interval: 10s

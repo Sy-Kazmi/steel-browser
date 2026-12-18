@@ -33,6 +33,12 @@ const CreateSession = z.object({
     "Session context data to be used in the created session",
   ),
   isSelenium: z.boolean().optional().describe("Indicates if Selenium is used in the session"),
+  solveCaptcha: z
+    .boolean()
+    .optional()
+    .describe(
+      "Solve CAPTCHAs automatically as pages load (needs CAPTCHA_SOLVER_ENABLED=true on the server).",
+    ),
   blockAds: z
     .boolean()
     .optional()
