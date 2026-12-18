@@ -10,6 +10,9 @@ import {
   solvePuzzle,
   successMessages,
 } from "./puzzle.js";
+import { geetestV4State, solveGeetestV4 } from "./geetest4.js";
+import { leminWidget, solveLemin } from "./lemin.js";
+import { solveTencent, tencentChallenge } from "./tencent.js";
 import { parseText, type AskVision } from "./vlm.js";
 import {
   geetestV3State,
@@ -321,6 +324,17 @@ export async function solveCaptcha(
       if (!isDomainAllowed(page.url(), domains))
         return { kind, ...(await solvePuzzle(page, ask, puzzle)) };
       // Widgets with a known structure are worked from the page, not from pictures.
+      // GeeTest v4 first: it also has a .geetest_holder, which the v3 check looks for.
+      if (kind === "puzzle" && (await geetestV4State(page)) !== null) {
+        return { kind, ...(await solveGeetestV4(page, ask, options.maxRounds)) };
+      }
+      if (kind === "puzzle" && (await tencentChallenge(page))) {
+        const answered = await solveTencent(page, ask, options.maxRounds);
+        if (answered) return { kind, ...answered };
+      }
+      if (kind === "puzzle" && (await leminWidget(page))) {
+        return { kind, ...(await solveLemin(page, ask, options.maxRounds)) };
+      }
       if (kind === "puzzle" && (await geetestV3State(page)) !== null) {
         return { kind, ...(await solveGeetestV3(page, options.maxRounds)) };
       }
