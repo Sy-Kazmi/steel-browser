@@ -23,6 +23,8 @@ import {
   solveMtcaptcha,
   startHcaptcha,
 } from "./widgets.js";
+import { awsWafLook, solveAwsWaf } from "./awswaf.js";
+import { solveYandex, yandexPresent } from "./yandex.js";
 
 export type CaptchaKind =
   | "recaptcha_v2"
@@ -33,6 +35,8 @@ export type CaptchaKind =
   | "proof_of_work"
   | "text"
   | "mtcaptcha"
+  | "aws_waf"
+  | "yandex"
   | "puzzle"
   | "none";
 
@@ -296,7 +300,9 @@ export async function detectCaptcha(page: Page): Promise<CaptchaKind> {
   // Invisible v2 and v3 look alike until a picture challenge opens.
   if (anchors.length) return (await openChallenge(page)) ? "recaptcha_v2" : "recaptcha_invisible";
   if (frames.some((f) => /hcaptcha\.com\/captcha/.test(f.url()))) return "hcaptcha";
+  if (await yandexPresent(page)) return "yandex";
   if (frames.some((f) => /challenges\.cloudflare\.com/.test(f.url()))) return "turnstile";
+  if (await awsWafLook(page)) return "aws_waf";
   if (await proofOfWork(page)) return "proof_of_work";
   if (await isPressAndHold(page)) return "press_and_hold";
   if (await mtcaptchaFrame(page)) return "mtcaptcha";
@@ -318,6 +324,12 @@ export async function solveCaptcha(
       return solveTextCaptcha(page, ask, options);
     case "mtcaptcha":
       return { kind, ...(await solveMtcaptcha(page, ask, options.maxRounds)) };
+    case "aws_waf":
+    case "yandex": {
+      const puzzle = { maxRounds: options.maxRounds, domains: options.puzzleDomains ?? [] };
+      const solve = kind === "aws_waf" ? solveAwsWaf : solveYandex;
+      return { kind, ...(await solve(page, ask, puzzle)) };
+    }
     case "hcaptcha":
     case "puzzle": {
       const domains = options.puzzleDomains ?? [];
