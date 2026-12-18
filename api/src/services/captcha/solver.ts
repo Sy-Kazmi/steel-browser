@@ -3,7 +3,6 @@ import { highlightRandomText, irregularClick } from "./mouse.js";
 import {
   capture,
   findPuzzle,
-  HOLD_MESSAGE,
   isDomainAllowed,
   isPressAndHold,
   newSuccess,
@@ -12,6 +11,7 @@ import {
 } from "./puzzle.js";
 import { audioMode, recaptchaAudio } from "./recaptcha-audio.js";
 import { geetestV4State, solveGeetestV4 } from "./geetest4.js";
+import { pressAndHold } from "./hold.js";
 import { leminWidget, solveLemin } from "./lemin.js";
 import { solveTencent, tencentChallenge } from "./tencent.js";
 import { parseText, type AskVision } from "./vlm.js";
@@ -382,7 +382,7 @@ export async function solveCaptcha(
     case "turnstile":
       return { kind, ...(await clickTurnstile(page)) };
     case "press_and_hold":
-      return { kind, solved: false, status: "unsupported", rounds: 0, message: HOLD_MESSAGE };
+      return { kind, ...(await pressAndHold(page, { domains: options.puzzleDomains ?? [] })) };
     default:
       return {
         kind,
