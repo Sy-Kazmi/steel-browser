@@ -480,3 +480,40 @@ export async function solveMtcaptcha(
     `MTCaptcha did not accept the model's reading after ${maxRounds} round(s).`,
   );
 }
+
+// ── Cloudflare Turnstile ─────────────────────────────────────────────────────
+
+const TURNSTILE_TOKEN = `(() => {
+  const f = document.querySelector("[name='cf-turnstile-response']");
+  return !!(f && f.value);
+})()`;
+
+/**
+ * Turnstile has no picture to read: it checks the browser. When it asks for a click ("Verify
+ * you are human") this presses the box once, like a person would, and waits for Cloudflare's
+ * answer. Nothing hides that the browser is automated, so Cloudflare still decides: it passes
+ * with test keys and on sites that let the browser in, and fails where Cloudflare says no.
+ */
+export async function clickTurnstile(page: Page, waitMs = 12_000): Promise<PuzzleResult> {
+  const token = async () => Boolean(await page.evaluate(TURNSTILE_TOKEN).catch(() => false));
+  const frame = () =>
+    page.frames().find((f) => /challenges\.cloudflare\.com\/.*turnstile/.test(f.url()));
+  // The widget may pass on its own, or show the box only after "Verifying…".
+  for (const end = Date.now() + 5_000; Date.now() < end; await sleep(500)) {
+    if (await token()) return result("solved", 0, "Turnstile passed without a click.");
+  }
+  const el = await frame()
+    ?.frameElement()
+    .catch(() => null);
+  const box = await boxOf(el ?? null);
+  if (!box) return result("failed", 0, "The Turnstile widget is not visible on the page.");
+  // The box sits at the widget's left edge, vertically centred.
+  const x = box.x + Math.min(30, box.width / 2);
+  const y = box.y + box.height / 2;
+  await hover(page, x, y);
+  await page.mouse.click(x, y);
+  for (const end = Date.now() + waitMs; Date.now() < end; await sleep(500)) {
+    if (await token()) return result("solved", 1, "Turnstile accepted the click.");
+  }
+  return result("failed", 1, "Cloudflare did not pass this browser after the click. Do not retry.");
+}

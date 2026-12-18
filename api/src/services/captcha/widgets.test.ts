@@ -8,6 +8,7 @@ import {
   solveHcaptchaChallenge,
   solveMtcaptcha,
   startHcaptcha,
+  clickTurnstile,
 } from "./widgets.js";
 
 // A stand-in for GeeTest v3, built from the real widget's markup: "Click to verify" opens a panel
@@ -322,6 +323,60 @@ describe.skipIf(!chrome)("known widgets", () => {
       expect(
         await solveHcaptchaChallenge(await open("<p>nothing</p>"), async () => "", 1),
       ).toBeNull();
+    });
+  });
+
+  describe("Cloudflare Turnstile", () => {
+    const CF = "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/g/turnstile/f/";
+    // The page keeps Cloudflare's token in cf-turnstile-response; the frame sends it once passed.
+    const site = `<!doctype html><body style="margin:40px">
+      <div class="cf-turnstile"><iframe src="${CF}x" style="width:300px;height:65px;border:0"></iframe>
+      <input type="hidden" name="cf-turnstile-response" value=""></div>
+      <script>addEventListener("message", (e) => {
+        if (e.data === "pass") document.querySelector("[name=cf-turnstile-response]").value = "token";
+      });</script></body>`;
+    // mode: "click" passes on a press on the box, "auto" passes alone, "refuse" never passes.
+    const widget = (mode: string) =>
+      `<!doctype html><body style="margin:0">
+      <label id="box" style="position:absolute;left:12px;top:20px;width:24px;height:24px;background:#ccc"></label>
+      <script>
+        window.clicks = 0;
+        const pass = () => parent.postMessage("pass", "*");
+        if (${JSON.stringify("MODE")} === "auto") setTimeout(pass, 300);
+        document.getElementById("box").addEventListener("click", () => {
+          window.clicks++;
+          if (${JSON.stringify("MODE")} === "click") pass();
+        });
+      </script></body>`.replaceAll('"MODE"', JSON.stringify(mode));
+    const page = (mode: string) => serve({ "https://site.example/": site, [CF]: widget(mode) });
+    const clicks = async (p: Page) =>
+      p
+        .frames()
+        .find((f) => f.url().startsWith(CF))!
+        .evaluate("window.clicks");
+
+    it("presses the box once and reads Cloudflare's token", async () => {
+      const p = await page("click");
+      expect(await clickTurnstile(p, 3000)).toMatchObject({
+        solved: true,
+        status: "solved",
+        rounds: 1,
+      });
+      expect(await clicks(p)).toBe(1);
+    });
+
+    it("does not click when the widget passes by itself", async () => {
+      const p = await page("auto");
+      expect(await clickTurnstile(p, 3000)).toMatchObject({ solved: true, rounds: 0 });
+      expect(await clicks(p)).toBe(0);
+    });
+
+    it("reports a refusal after one click and says not to retry", async () => {
+      const p = await page("refuse");
+      const result = await clickTurnstile(p, 1500);
+      expect(result).toMatchObject({ solved: false, status: "failed", rounds: 1 });
+      expect(result.message).toMatch(/Do not retry/);
+      expect(await clicks(p)).toBe(1);
     });
   });
 });
