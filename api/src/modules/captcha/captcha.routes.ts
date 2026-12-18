@@ -3,6 +3,9 @@ import { quickAction } from "../commands/commands.guard.js";
 import { detectCaptcha, solveCaptcha } from "../../services/captcha/solver.js";
 import { parseDomains } from "../../services/captcha/puzzle.js";
 import { createVlmClient, vlmConfigFromEnv } from "../../services/captcha/vlm.js";
+import { CaptchaAutoPlugin, CaptchaAutoSolver } from "../../services/captcha/auto.js";
+
+const truthy = (v?: string) => v === "true" || v === "1";
 
 interface SolveBody {
   maxRounds?: number;
@@ -44,6 +47,53 @@ async function routes(server: FastifyInstance) {
   const vlm = vlmConfigFromEnv();
   const ask = createVlmClient(vlm);
   const puzzleDomains = parseDomains(process.env.CAPTCHA_PUZZLE_DOMAINS);
+  const solveOptions = () => ({ maxRounds: 5, maxImagePx: vlm.maxImagePx, puzzleDomains });
+
+  // Automatic solving as pages load: for sessions started with solveCaptcha, or all of them.
+  const auto = new CaptchaAutoSolver({
+    ask,
+    options: solveOptions,
+    sessionWantsIt: () => server.sessionService.activeSession?.solveCaptcha === true,
+    always: truthy(process.env.CAPTCHA_AUTO_SOLVE),
+    skipDomains: parseDomains(process.env.CAPTCHA_AUTO_SKIP_DOMAINS),
+    log: (msg) => server.log.info(msg),
+  });
+  server.cdpService.registerPlugin(new CaptchaAutoPlugin(auto));
+
+  server.get(
+    "/captcha/auto",
+    {
+      schema: {
+        operationId: "captchaAutoStatus",
+        description:
+          "Whether CAPTCHAs are solved automatically in this session, and the last attempts (newest last).",
+        tags: ["Captcha"],
+        summary: "Automatic CAPTCHA solving",
+        response: {
+          200: {
+            type: "object",
+            properties: {
+              enabled: { type: "boolean" },
+              attempts: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: {
+                    ...resultSchema.properties,
+                    url: { type: "string" },
+                    at: { type: "string" },
+                    seconds: { type: "integer" },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+    async (_request: FastifyRequest, reply: FastifyReply) =>
+      reply.send({ enabled: auto.enabled(), attempts: auto.attempts }),
+  );
 
   server.get(
     "/captcha/detect",
@@ -88,12 +138,14 @@ async function routes(server: FastifyInstance) {
       quickAction(server, request as never, reply, async () => {
         const page = await server.cdpService.getPrimaryPage();
         try {
-          const result = await solveCaptcha(page, ask, {
-            maxRounds: request.body?.maxRounds ?? 5,
-            submit: request.body?.submit ?? false,
-            maxImagePx: vlm.maxImagePx,
-            puzzleDomains,
-          });
+          // Waits for an automatic solve already running, then looks again.
+          const result = await auto.exclusive(() =>
+            solveCaptcha(page, ask, {
+              ...solveOptions(),
+              maxRounds: request.body?.maxRounds ?? 5,
+              submit: request.body?.submit ?? false,
+            }),
+          );
           return reply.send(result);
         } catch (err) {
           request.log.error({ err }, "CAPTCHA solve failed");

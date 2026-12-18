@@ -67,6 +67,31 @@ curl -H "Steel-Api-Key: $KEY" -H "Content-Type: application/json" \
 A typical agent loop: navigate, call `/v1/captcha/detect`, and if it is not `none`, call
 `/v1/captcha/solve` before carrying on.
 
+## Automatic solving
+
+Steel can also solve on its own, so a client that only navigates gets past the CAPTCHA:
+
+- per session: start it with `{"solveCaptcha": true}` on `POST /v1/sessions`;
+- for every session, including a client that connects straight to the CDP address without
+  creating one: `CAPTCHA_AUTO_SOLVE=true`.
+
+After each page load or URL change it looks for a CAPTCHA (after 2 s and again after 8 s) and
+solves it with the same method `/v1/captcha/solve` would pick. It never submits a form, and it fills
+a text answer only when the box or its picture says "captcha", so a sign-in code box ("verification
+code") is left alone. Puzzles still need `CAPTCHA_PUZZLE_DOMAINS`. Sites in
+`CAPTCHA_AUTO_SKIP_DOMAINS` are never touched. A call to `/v1/captcha/solve` waits for an automatic
+solve that is already running.
+
+`GET /v1/captcha/auto` says whether it is on and lists the last 20 attempts:
+
+```json
+{"enabled":true,"attempts":[{"kind":"proof_of_work","solved":true,"status":"solved","rounds":0,
+  "message":"The widget finished its calculation.","url":"https://altcha.org/","at":"…","seconds":1}]}
+```
+
+A CAPTCHA that only appears after a click (no page load) is not seen by this: call
+`/v1/captcha/solve` for it.
+
 ## Friendly Captcha and ALTCHA
 
 Both make the browser do a calculation, and most sites only start it when the visitor clicks

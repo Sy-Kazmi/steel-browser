@@ -119,6 +119,7 @@ export class SessionService {
     dangerouslyLogRequestDetails?: boolean;
     captureWorkerNetwork?: boolean;
     caCertificates?: string[];
+    solveCaptcha?: boolean;
   }): Promise<SessionDetails> {
     const {
       sessionId,
@@ -170,7 +171,7 @@ export class SessionService {
       id: sessionId || uuidv4(),
       status: "idle",
       proxy: proxyUrl,
-      solveCaptcha: false,
+      solveCaptcha: options.solveCaptcha === true,
       dimensions: finalDimensions,
       isSelenium,
       deviceConfig,
