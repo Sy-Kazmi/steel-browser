@@ -11,7 +11,9 @@ CAPTCHA images are sent to a third-party solving service.
 |---|---|---|
 | Text in an image (distorted letters and digits next to an answer box) | Yes | The model reads the characters; they are typed into the box. |
 | reCAPTCHA v2 ("I'm not a robot" + picture grid) | Yes | Ticks the box; for each picture round the model picks the matching tiles, then Verify. Handles "click until none are left" rounds. |
-| GeeTest v3/v4 sliders, MTCaptcha, click-in-order, rotate, hCaptcha pictures, other visual puzzles | On approved domains | The generic puzzle solver below. |
+| MTCaptcha (`mtcaptcha`) | Yes | The model reads the picture in MTCaptcha's frame; the answer is typed in and MTCaptcha checks it itself. A wrong reading brings a new picture, which is read again. |
+| hCaptcha (checkbox + picture challenge) | On approved domains | See "Widgets worked from the page" below. |
+| GeeTest v3/v4 sliders, click-in-order, rotate, other visual puzzles | On approved domains | The generic puzzle solver below. |
 | Friendly Captcha, ALTCHA (`proof_of_work`) | Yes | Clicks the widget to start it (both wait for a click), then waits up to two minutes for the browser's calculation. If ALTCHA asks for a code from an image, the model reads it, types it and presses Verify. |
 | Press and hold | No | Detected as `press_and_hold` and reported as `unsupported`; it judges the visitor, not an answer. |
 | Cloudflare Turnstile, reCAPTCHA v3 and invisible (`recaptcha_invisible`) | No | These score the browser and its behaviour; there is no picture for a model to answer. If an invisible reCAPTCHA opens a picture challenge, call solve again and it is handled as v2. |
@@ -148,12 +150,25 @@ the piece's outline (the model is asked only if nothing matches).
   other sites (articles or adverts about CAPTCHAs) are not taken for a puzzle. If a start click still
   leaves the page, it goes back once and tries again.
 
-Two widgets are worked from the page instead of from pictures, still only on approved domains:
+### Widgets worked from the page
+
+These widgets' structure is known, so less is left to the model. hCaptcha and GeeTest still run only
+on approved domains; MTCaptcha is a text CAPTCHA and runs everywhere, like other text CAPTCHAs.
 
 - **hCaptcha**: the checkbox inside hCaptcha's frame is ticked directly. A token straight away is
-  `solved`; otherwise the picture challenge opens and the generic solver works on it. hCaptcha's
-  "drag the matching piece into the gap" challenge is not handled yet (it is a free drag with a
-  choice of pieces, not a slider).
+  `solved`. Otherwise the picture challenge opens. Its instruction is read from the frame and given
+  to the model with the picture, so the model only has to find things:
+  - "Drag ..." ("the matching puzzle piece into the gap", "each character to its matching
+    character"): the model points to the piece and then to where it goes, and the piece is dragged
+    there. For "each" or "all" it is asked again after every drag until it says none is left.
+  - Anything else ("Select two objects that do not follow the pattern", "Click on ..."): the model
+    points to each thing to click.
+
+  Then the frame's own button (Next / Verify / Skip) is pressed and the next picture is answered
+  the same way, up to `maxRounds`. `solved` comes from hCaptcha's `h-captcha-response` token. If no
+  challenge of this shape is open, the generic solver takes over.
+- **MTCaptcha**: waits until the real picture has loaded (it shows a blank one first), reads it,
+  types the answer into MTCaptcha's box and waits for its `mtcaptcha-verifiedtoken`.
 - **GeeTest v3**: "Click to verify", then the hole is read from GeeTest's own canvases (the picture
   with and without it) and the slider dragged that far; no model is needed. `solved` comes from
   GeeTest's own `geetest_validate` field. When GeeTest shows "Network failure" its check is used up;
