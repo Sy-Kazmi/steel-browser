@@ -16,6 +16,7 @@ import { leminWidget, solveLemin } from "./lemin.js";
 import { solveTencent, tencentChallenge } from "./tencent.js";
 import { parseText, type AskVision } from "./vlm.js";
 import {
+  clickTurnstile,
   geetestV3State,
   mtcaptchaFrame,
   solveGeetestV3,
@@ -379,17 +380,9 @@ export async function solveCaptcha(
           "This reCAPTCHA scores the visitor and shows no picture. If the page's own button opens a picture challenge, call solve again.",
       };
     case "turnstile":
+      return { kind, ...(await clickTurnstile(page)) };
     case "press_and_hold":
-      return {
-        kind,
-        solved: false,
-        status: "unsupported",
-        rounds: 0,
-        message:
-          kind === "turnstile"
-            ? "Cloudflare Turnstile checks the browser, not a picture, so a vision model cannot answer it."
-            : HOLD_MESSAGE,
-      };
+      return { kind, solved: false, status: "unsupported", rounds: 0, message: HOLD_MESSAGE };
     default:
       return {
         kind,

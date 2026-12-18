@@ -19,7 +19,8 @@ CAPTCHA images are sent to a third-party solving service.
 | Yandex SmartCaptcha (`yandex`) | Checkbox anywhere; pictures on approved domains | See "AWS WAF and Yandex SmartCaptcha" below. Sliders are `unsupported`. |
 | Friendly Captcha, ALTCHA (`proof_of_work`) | Yes | Clicks the widget to start it (both wait for a click), then waits up to two minutes for the browser's calculation. If ALTCHA asks for a code from an image, the model reads it, types it and presses Verify. |
 | Press and hold | No | Detected as `press_and_hold` and reported as `unsupported`; it judges the visitor, not an answer. |
-| Cloudflare Turnstile, reCAPTCHA v3 and invisible (`recaptcha_invisible`) | No | These score the browser and its behaviour; there is no picture for a model to answer. If an invisible reCAPTCHA opens a picture challenge, call solve again and it is handled as v2. |
+| Cloudflare Turnstile (`turnstile`) | Tick box only | Waits for the widget, and if it asks "Verify you are human" presses the box once and waits for Cloudflare's token. Nothing hides that the browser is automated, so Cloudflare decides: it passes with Cloudflare's test keys and on sites that let the browser in, and returns `failed` where Cloudflare says no. Do not retry a `failed` Turnstile. |
+| reCAPTCHA v3 and invisible (`recaptcha_invisible`) | No | These score the browser and its behaviour; there is no picture for a model to answer. If an invisible reCAPTCHA opens a picture challenge, call solve again and it is handled as v2. |
 
 Expect partial success on reCAPTCHA grids: it depends on the model, and Google often
 refuses challenges from datacenter IPs ("Try again later"), which no solver can get past.

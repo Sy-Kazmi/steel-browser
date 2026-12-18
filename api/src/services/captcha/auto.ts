@@ -36,7 +36,7 @@ export interface AutoSolveDeps {
   checkAfterMs?: number[];
 }
 
-const NOTHING_TO_DO: CaptchaKind[] = ["none", "recaptcha_invisible", "turnstile", "press_and_hold"];
+const NOTHING_TO_DO: CaptchaKind[] = ["none", "recaptcha_invisible", "press_and_hold"];
 
 /** The text CAPTCHA the detector marked says "captcha" on the box or its picture. */
 const SAYS_CAPTCHA = `(() => {
