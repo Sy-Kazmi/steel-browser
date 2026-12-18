@@ -4,12 +4,14 @@ import {
   capture,
   findPuzzle,
   HOLD_MESSAGE,
+  isDomainAllowed,
   isPressAndHold,
   newSuccess,
   solvePuzzle,
   successMessages,
 } from "./puzzle.js";
 import { parseText, type AskVision } from "./vlm.js";
+import { geetestV3State, solveGeetestV3, startHcaptcha } from "./widgets.js";
 
 export type CaptchaKind =
   | "recaptcha_v2"
@@ -302,14 +304,29 @@ export async function solveCaptcha(
     case "text":
       return solveTextCaptcha(page, ask, options);
     case "hcaptcha":
-    case "puzzle":
-      return {
-        kind,
-        ...(await solvePuzzle(page, ask, {
-          maxRounds: options.maxRounds,
-          domains: options.puzzleDomains ?? [],
-        })),
-      };
+    case "puzzle": {
+      const domains = options.puzzleDomains ?? [];
+      const puzzle = { maxRounds: options.maxRounds, domains };
+      if (!isDomainAllowed(page.url(), domains))
+        return { kind, ...(await solvePuzzle(page, ask, puzzle)) };
+      // Widgets with a known structure are worked from the page, not from pictures.
+      if (kind === "puzzle" && (await geetestV3State(page)) !== null) {
+        return { kind, ...(await solveGeetestV3(page, options.maxRounds)) };
+      }
+      if (kind === "hcaptcha") {
+        const start = await startHcaptcha(page);
+        if (start === "token") {
+          return {
+            kind,
+            solved: true,
+            status: "solved",
+            rounds: 0,
+            message: "hCaptcha accepted the checkbox.",
+          };
+        }
+      }
+      return { kind, ...(await solvePuzzle(page, ask, puzzle)) };
+    }
     case "proof_of_work":
       return solveProofOfWork(page, ask, options);
     case "recaptcha_invisible":

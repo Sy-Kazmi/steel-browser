@@ -164,12 +164,15 @@ const FIND_PUZZLE = `(() => {
   // 3. anything named like one, 4. a widget still waiting for its first click.
   const open = first([...document.querySelectorAll(".geetest_box, .geetest_panel_box, iframe[src*='hcaptcha.com'][src*='frame=challenge'], iframe[src*='mtcaptcha.com']")]
     .filter((el) => el.getBoundingClientRect().height >= 100));
+  // A part of the page that links to other sites is an article or advert about CAPTCHAs, not one.
+  const offsite = (el) => [...el.querySelectorAll("a[href]")].some((a) => { try { return new URL(a.href).host !== location.host; } catch (e) { return false; } });
   const around = () => {
     const label = (b) => (b.innerText || b.value || b.getAttribute("aria-label") || "").trim();
     for (const wanted of [/^(check|verify|submit|confirm|continue|next|ok|done|send)\\b/i, /\\S/]) {
       for (const el of document.querySelectorAll("img, canvas")) {
         if (!KEY.test(words(el)) || !usable(el)) continue;
         for (let up = el.parentElement, i = 0; up && i < 6; up = up.parentElement, i++) {
+          if (offsite(up)) break;
           if ([...up.querySelectorAll("button, input[type=submit]")].some((b) => wanted.test(label(b))) && usable(up)) return up;
         }
       }
@@ -183,7 +186,8 @@ const FIND_PUZZLE = `(() => {
     return first(parts.filter((d) => d.querySelector(PICTURE))) || first(parts.filter((d) => d.querySelector("button, input"))) || el;
   };
   const named = () => {
-    const all = [...new Set([...document.querySelectorAll("iframe, form, section, dialog, div")].filter((el) => KEY.test(words(el))).map(widget))];
+    const all = [...new Set([...document.querySelectorAll("iframe, form, section, dialog, div")].filter((el) => KEY.test(words(el))).map(widget))]
+      .filter((el) => el.tagName === "IFRAME" || !offsite(el));
     return first(all.filter((el) => el.tagName === "IFRAME" || el.querySelector(PICTURE)))
       || first(all.filter((el) => el.querySelector("svg, input, button")))
       || first(all);
@@ -473,7 +477,7 @@ async function turnUpright(page: Page, ask: AskVision, box: Box, look: Look): Pr
     const close = await pictureOf();
     shots.push(close);
     upright.push(/^\s*yes\b/i.test(await ask(UPRIGHT_PROMPT, close)));
-    await page.mouse.click(x, y);
+    await clickAt(page, x, y);
     await page.mouse.move(box.x + 2, box.y + 2); // a highlighted button would look like a change
     await sleep(500);
     const next = await shoot(page, box);
@@ -494,7 +498,7 @@ async function turnUpright(page: Page, ask: AskVision, box: Box, look: Look): Pr
   if (debug) console.log(`[captcha]   upright at ${upright.map(Number).join("")} -> stop ${stop}`);
   if (stop === null) return false;
   for (let i = 0; i < stop; i++) {
-    await page.mouse.click(x, y);
+    await clickAt(page, x, y);
     await sleep(250);
   }
   return true;
@@ -532,10 +536,35 @@ export function middleOfLongestRun(values: boolean[]): number | null {
   return best ? (best[0] + Math.floor((best[1] - 1) / 2)) % n : null;
 }
 
+/** The link under a point, if a click there would open another page. */
+const LINK_AT = (x: number, y: number) => `(() => {
+  const a = document.elementFromPoint(${x}, ${y})?.closest("a[href]");
+  if (!a) return null;
+  const href = a.getAttribute("href") || "";
+  if (!href || href.startsWith("#") || /^javascript:/i.test(href)) return null;
+  const u = new URL(a.href, location.href);
+  return u.href.split("#")[0] === location.href.split("#")[0] ? null : u.href;
+})()`;
+
+/**
+ * Click a point the model chose, unless it is on a link: a puzzle never needs one, and models
+ * sometimes point at a nearby "Add to Chrome" or privacy link, which leaves the page.
+ */
+export async function clickAt(page: Page, x: number, y: number, clickCount = 1): Promise<boolean> {
+  const link = await page.evaluate(LINK_AT(x, y)).catch(() => null);
+  if (link) {
+    if (debug) console.log(`[captcha]   not clicking a link (${String(link).slice(0, 80)})`);
+    return false;
+  }
+  if (clickCount > 1) await page.mouse.click(x, y, { clickCount });
+  else await page.mouse.click(x, y);
+  return true;
+}
+
 async function submit(page: Page, box: Box, look: Look): Promise<boolean> {
   const button = parsePoint(await look(BUTTON_PROMPT));
-  if (button) await page.mouse.click(...toPage(button, box));
-  return Boolean(button);
+  if (button) return clickAt(page, ...toPage(button, box));
+  return false;
 }
 
 export async function solvePuzzle(
@@ -575,7 +604,23 @@ export async function solvePuzzle(
         );
   };
   let selected: { picks: number[]; shots: string[] } | null = null;
+  let startedAt = 0;
+  let wentBack = false;
   for (let round = 1; round <= options.maxRounds; round++) {
+    // A start click that opened another page was a mistake, not an answer: go back once.
+    if (page.url() !== startUrl && startedAt === round - 1 && !acted && !wentBack) {
+      wentBack = true;
+      if (debug) console.log(`[captcha] left the page for ${page.url()}, going back`);
+      await page.goBack({ waitUntil: "domcontentloaded", timeout: 15_000 }).catch(() => null);
+      await sleep(2_000);
+      if (page.url() !== startUrl) {
+        return result(
+          "failed",
+          round - 1,
+          "A click left the page and going back did not return to it.",
+        );
+      }
+    }
     // A step can navigate, so the domain is checked again before every look.
     if (!allowed()) return result("failed", round - 1, "The page moved to a domain not approved.");
     if (await isPressAndHold(page)) return result("unsupported", round - 1, HOLD_MESSAGE);
@@ -603,7 +648,7 @@ export async function solvePuzzle(
         // Clicks from the last try may still be marked on the picture.
         const reset = parsePoint(await look(RESET_PROMPT));
         if (reset) {
-          await page.mouse.click(...toPage(reset, box));
+          await clickAt(page, ...toPage(reset, box));
           await sleep(1_500);
         }
       }
@@ -641,7 +686,7 @@ export async function solvePuzzle(
     if (kind === "start") {
       const button = parsePoint(await look(START_PROMPT));
       if (!button) continue;
-      await page.mouse.click(...toPage(button, box));
+      if (await clickAt(page, ...toPage(button, box))) startedAt = round;
       await sleep(2_500);
     } else if (kind === "tiles") {
       const target = (await look(TARGET_PROMPT)).trim().slice(0, 60);
@@ -690,7 +735,7 @@ export async function solvePuzzle(
           ? spreadOut(points, everything)
           : everything;
       for (const point of points) {
-        await page.mouse.click(...toPage(point, box));
+        if (!(await clickAt(page, ...toPage(point, box)))) continue;
         acted = true;
         await sleep(250);
       }
@@ -716,7 +761,7 @@ export async function solvePuzzle(
       const answer = reply.trim().split("\n")[0]!.slice(0, 64);
       if (debug) console.log(`[captcha]   typing "${answer}"`);
       if (!answer) continue;
-      await page.mouse.click(x, y, { clickCount: 3 });
+      if (!(await clickAt(page, x, y, 3))) continue;
       await page.keyboard.type(answer, { delay: 30 });
       acted = true;
       // Some widgets check by themselves as soon as the text is complete.

@@ -119,6 +119,20 @@ the piece's outline (the model is asked only if nothing matches).
   the result is `filled`.
 - It needs a model that gives coordinates from 0 to 1000, such as Qwen3-VL. Qwen2.5-VL does not.
 - Mouse movement is plain and direct. It does not disguise the browser or imitate a person.
+- It never clicks a link, even when the model points at one, and parts of the page that link to
+  other sites (articles or adverts about CAPTCHAs) are not taken for a puzzle. If a start click still
+  leaves the page, it goes back once and tries again.
+
+Two widgets are worked from the page instead of from pictures, still only on approved domains:
+
+- **hCaptcha**: the checkbox inside hCaptcha's frame is ticked directly. A token straight away is
+  `solved`; otherwise the picture challenge opens and the generic solver works on it. hCaptcha's
+  "drag the matching piece into the gap" challenge is not handled yet (it is a free drag with a
+  choice of pieces, not a slider).
+- **GeeTest v3**: "Click to verify", then the hole is read from GeeTest's own canvases (the picture
+  with and without it) and the slider dragged that far; no model is needed. `solved` comes from
+  GeeTest's own `geetest_validate` field. When GeeTest shows "Network failure" its check is used up;
+  the result says to reload the page for a new one.
 
 ## Use responsibly
 
