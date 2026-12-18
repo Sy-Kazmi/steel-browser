@@ -10,6 +10,7 @@ import {
   solvePuzzle,
   successMessages,
 } from "./puzzle.js";
+import { audioMode, recaptchaAudio } from "./recaptcha-audio.js";
 import { parseText, type AskVision } from "./vlm.js";
 import {
   geetestV3State,
@@ -537,6 +538,10 @@ async function solveRecaptchaV2(
     await sleep(2_500);
   }
   if (await anchorChecked(anchor)) return result("solved", 0, "Passed on the checkbox alone.");
+  // CAPTCHA_AUDIO_FALLBACK=first: answer the audio challenge instead of the picture grid.
+  const audioFirst =
+    audioMode() === "first" ? await recaptchaAudio(page, anchor, options.maxRounds) : null;
+  if (audioFirst) return result(audioFirst.status, audioFirst.rounds, audioFirst.message);
 
   let lastError = "";
   for (let round = 1; round <= options.maxRounds; round++) {
@@ -565,12 +570,15 @@ async function solveRecaptchaV2(
       const grid = await challenge
         .waitForSelector("#rc-imageselect-target table", { timeout: 10_000 })
         .catch(() => null);
-      if (!grid)
+      if (!grid) {
+        const audio = await recaptchaAudio(page, anchor, options.maxRounds);
+        if (audio) return result(audio.status, round - 1 + audio.rounds, audio.message);
         return result(
           "failed",
           round - 1,
           "This challenge type (for example audio) is not supported.",
         );
+      }
 
       const instruction = await challenge
         .$eval(".rc-imageselect-instructions", (el) =>
@@ -668,6 +676,9 @@ async function solveRecaptchaV2(
 
     if (await anchorChecked(anchor)) return result("solved", round, `Solved in ${round} round(s).`);
   }
+  // CAPTCHA_AUDIO_FALLBACK=true: the picture grid was not solved, try the audio challenge.
+  const audio = await recaptchaAudio(page, anchor, options.maxRounds);
+  if (audio) return result(audio.status, options.maxRounds + audio.rounds, audio.message);
   return result(
     "failed",
     options.maxRounds,

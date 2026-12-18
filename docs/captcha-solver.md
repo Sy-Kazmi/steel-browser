@@ -10,7 +10,7 @@ CAPTCHA images are sent to a third-party solving service.
 | CAPTCHA | Supported | How |
 |---|---|---|
 | Text in an image (distorted letters and digits next to an answer box) | Yes | The model reads the characters; they are typed into the box. |
-| reCAPTCHA v2 ("I'm not a robot" + picture grid) | Yes | Ticks the box; for each picture round the model picks the matching tiles, then Verify. Handles "click until none are left" rounds. |
+| reCAPTCHA v2 ("I'm not a robot" + picture grid) | Yes | Ticks the box; for each picture round the model picks the matching tiles, then Verify. Handles "click until none are left" rounds. Optionally the audio challenge instead (see "reCAPTCHA audio challenge"). |
 | MTCaptcha (`mtcaptcha`) | Yes | The model reads the picture in MTCaptcha's frame; the answer is typed in and MTCaptcha checks it itself. A wrong reading brings a new picture, which is read again. |
 | hCaptcha (checkbox + picture challenge) | On approved domains | See "Widgets worked from the page" below. |
 | GeeTest v3/v4 sliders, click-in-order, rotate, other visual puzzles | On approved domains | The generic puzzle solver below. |
@@ -108,6 +108,56 @@ hidden field is filled before the code is checked.
 
 To try it: open https://playground.altcha.org, turn on `mockCodeChallenge` on the Challenge
 tab (the code is always 74539) and call solve.
+
+## reCAPTCHA audio challenge
+
+reCAPTCHA v2 offers an audio challenge for people who cannot see the pictures: the headphones
+button swaps the grid for a short recording of a few spoken words, an answer box and Verify.
+With a speech-to-text server, the solver can answer it:
+
+1. Start a server that speaks the OpenAI transcription API (`POST /v1/audio/transcriptions`).
+   The compose file has one, [speaches](https://github.com/speaches-ai/speaches) (faster-whisper),
+   in the `captcha` profile next to Ollama, set up for an NVIDIA GPU:
+
+   ```bash
+   docker compose --profile captcha up -d
+   # download the model once
+   docker compose exec api curl -fsS -X POST http://whisper:8000/v1/models/Systran/faster-whisper-small
+   ```
+
+   Without a GPU, change its image to `ghcr.io/speaches-ai/speaches:latest-cpu` and delete its
+   `deploy` block; `faster-whisper-small` is quick enough on CPU for clips this short. Any other
+   compatible server works (faster-whisper-server, whisper.cpp server, LocalAI, a hosted endpoint
+   with `CAPTCHA_STT_MODEL=whisper-1`).
+
+2. In `.env`:
+
+   ```bash
+   CAPTCHA_AUDIO_FALLBACK=true        # or "first" to skip the picture grid
+   CAPTCHA_STT_URL=http://whisper:8000/v1
+   CAPTCHA_STT_MODEL=Systran/faster-whisper-small
+   # CAPTCHA_STT_API_KEY=             # sent as a Bearer token if set
+   # CAPTCHA_STT_TIMEOUT_MS=30000
+   ```
+
+3. `docker compose up -d --build api`
+
+With `true`, the audio challenge is tried when the picture rounds end unsolved (or when the
+challenge shows no grid); with `first`, it is used straight after the checkbox and the grid is
+never shown to the vision model. Nothing changes while `CAPTCHA_STT_URL` is empty.
+
+How it works: the headphones button is pressed, the MP3 is fetched from inside Google's challenge
+frame, sent to the server, and the transcript (lower case, no punctuation) typed into the answer
+box before Verify. Google often wants two or three correct answers in a row ("Multiple correct
+solutions required"); each new recording counts as a round, up to `maxRounds`. If nothing was
+heard, the reload button asks for another recording. `solved` comes from the checkbox's tick, which
+comes with the `g-recaptcha-response` token. Clicks are plain and straight, whatever
+`CAPTCHA_IRREGULAR_MOUSE` says.
+
+Google often refuses the audio challenge to browsers it does not trust ("Your computer or
+network may be sending automated queries", "Try again later"). The solver then stops at once and
+returns `failed` with Google's words in `message`. It does not retry or try to get around it;
+that browser or IP has to wait.
 
 ## Mouse movement
 
