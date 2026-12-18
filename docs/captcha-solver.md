@@ -14,6 +14,8 @@ CAPTCHA images are sent to a third-party solving service.
 | MTCaptcha (`mtcaptcha`) | Yes | The model reads the picture in MTCaptcha's frame; the answer is typed in and MTCaptcha checks it itself. A wrong reading brings a new picture, which is read again. |
 | hCaptcha (checkbox + picture challenge) | On approved domains | See "Widgets worked from the page" below. |
 | GeeTest v3/v4 sliders, click-in-order, rotate, other visual puzzles | On approved domains | The generic puzzle solver below. |
+| AWS WAF CAPTCHA (`aws_waf`: "choose all the ...", "how many ...") | On approved domains | See "AWS WAF and Yandex SmartCaptcha" below. The audio puzzle is `unsupported`. |
+| Yandex SmartCaptcha (`yandex`) | Checkbox anywhere; pictures on approved domains | See "AWS WAF and Yandex SmartCaptcha" below. Sliders are `unsupported`. |
 | Friendly Captcha, ALTCHA (`proof_of_work`) | Yes | Clicks the widget to start it (both wait for a click), then waits up to two minutes for the browser's calculation. If ALTCHA asks for a code from an image, the model reads it, types it and presses Verify. |
 | Press and hold | No | Detected as `press_and_hold` and reported as `unsupported`; it judges the visitor, not an answer. |
 | Cloudflare Turnstile, reCAPTCHA v3 and invisible (`recaptcha_invisible`) | No | These score the browser and its behaviour; there is no picture for a model to answer. If an invisible reCAPTCHA opens a picture challenge, call solve again and it is handled as v2. |
@@ -173,6 +175,27 @@ on approved domains; MTCaptcha is a text CAPTCHA and runs everywhere, like other
   with and without it) and the slider dragged that far; no model is needed. `solved` comes from
   GeeTest's own `geetest_validate` field. When GeeTest shows "Network failure" its check is used up;
   the result says to reload the page for a new one.
+
+## AWS WAF and Yandex SmartCaptcha
+
+- **AWS WAF CAPTCHA** (`aws_waf`): found from AWS's own script (`*.awswaf.com`) and its container
+  (`#captcha-container` or an `awswaf` element). It runs only on `CAPTCHA_PUZZLE_DOMAINS`: the
+  widget is a site's bot wall, so getting past it is for sites you own or may automate; elsewhere
+  the result is `not_allowed` and nothing is clicked. On the interstitial it presses Begin. The
+  instruction is read from the page and given to the model with the picture: for "choose all the
+  ..." the model points to each matching picture, which is clicked; for "how many ..." it counts
+  and the number is typed in. Then Confirm. `solved` comes from a new `aws-waf-token` cookie or
+  the widget closing. The audio puzzle is reported as `unsupported`.
+- **Yandex SmartCaptcha** (`yandex`): the "I'm not a robot" checkbox in Yandex's frame is ticked on
+  any domain, because that is a single click with no answer worked out; a token in `smart-token`
+  straight away is `solved`. If Yandex then opens a picture challenge, it is answered only on
+  `CAPTCHA_PUZZLE_DOMAINS` (otherwise `not_allowed`). For "click the pictures in this order" the
+  model sees the strip of outlines and the picture together and points to the objects in order;
+  points outside the picture are dropped, then Submit is pressed. Sliders are `unsupported`.
+
+Both were built from the published integration (AWS's `AwsWafCaptcha` JavaScript API, Yandex's
+`smart-token` field and frames) and tested against stand-in widgets; neither has been run against
+the real widget yet, so expect to adjust selectors the first time one is met live (`CAPTCHA_DEBUG=true`).
 
 ## Use responsibly
 
