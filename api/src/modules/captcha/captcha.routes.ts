@@ -26,6 +26,8 @@ const resultSchema = {
         "proof_of_work",
         "text",
         "mtcaptcha",
+        "aws_waf",
+        "yandex",
         "puzzle",
         "none",
       ],

@@ -10,10 +10,13 @@ CAPTCHA images are sent to a third-party solving service.
 | CAPTCHA | Supported | How |
 |---|---|---|
 | Text in an image (distorted letters and digits next to an answer box) | Yes | The model reads the characters; they are typed into the box. |
-| reCAPTCHA v2 ("I'm not a robot" + picture grid) | Yes | Ticks the box; for each picture round the model picks the matching tiles, then Verify. Handles "click until none are left" rounds. |
+| reCAPTCHA v2 ("I'm not a robot" + picture grid) | Yes | Ticks the box; for each picture round the model picks the matching tiles, then Verify. Handles "click until none are left" rounds. Optionally the audio challenge instead (see "reCAPTCHA audio challenge"). |
 | MTCaptcha (`mtcaptcha`) | Yes | The model reads the picture in MTCaptcha's frame; the answer is typed in and MTCaptcha checks it itself. A wrong reading brings a new picture, which is read again. |
 | hCaptcha (checkbox + picture challenge) | On approved domains | See "Widgets worked from the page" below. |
-| GeeTest v3/v4 sliders, click-in-order, rotate, other visual puzzles | On approved domains | The generic puzzle solver below. |
+| GeeTest v3, GeeTest v4 (slide, icon/word click, nine), Tencent (slide, click), Lemin cropped | On approved domains | See "Widgets worked from the page" below. GeeTest and Lemin often judge the drag itself; see there. |
+| Other visual puzzles (rotate, other click-in-order and sliders) | On approved domains | The generic puzzle solver below. |
+| AWS WAF CAPTCHA (`aws_waf`: "choose all the ...", "how many ...") | On approved domains | See "AWS WAF and Yandex SmartCaptcha" below. The audio puzzle is `unsupported`. |
+| Yandex SmartCaptcha (`yandex`) | Checkbox anywhere; pictures on approved domains | See "AWS WAF and Yandex SmartCaptcha" below. Sliders are `unsupported`. |
 | Friendly Captcha, ALTCHA (`proof_of_work`) | Yes | Clicks the widget to start it (both wait for a click), then waits up to two minutes for the browser's calculation. If ALTCHA asks for a code from an image, the model reads it, types it and presses Verify. |
 | Press and hold | No | Detected as `press_and_hold` and reported as `unsupported`; it judges the visitor, not an answer. |
 | Cloudflare Turnstile, reCAPTCHA v3 and invisible (`recaptcha_invisible`) | No | These score the browser and its behaviour; there is no picture for a model to answer. If an invisible reCAPTCHA opens a picture challenge, call solve again and it is handled as v2. |
@@ -87,8 +90,21 @@ solve that is already running.
 `GET /v1/captcha/auto` says whether it is on and lists the last 20 attempts:
 
 ```json
-{"enabled":true,"attempts":[{"kind":"proof_of_work","solved":true,"status":"solved","rounds":0,
-  "message":"The widget finished its calculation.","url":"https://altcha.org/","at":"…","seconds":1}]}
+{
+  "enabled": true,
+  "attempts": [
+    {
+      "kind": "proof_of_work",
+      "solved": true,
+      "status": "solved",
+      "rounds": 0,
+      "message": "The widget finished its calculation.",
+      "url": "https://altcha.org/",
+      "at": "…",
+      "seconds": 1
+    }
+  ]
+}
 ```
 
 A CAPTCHA that only appears after a click (no page load) is not seen by this: call
@@ -108,6 +124,56 @@ hidden field is filled before the code is checked.
 
 To try it: open https://playground.altcha.org, turn on `mockCodeChallenge` on the Challenge
 tab (the code is always 74539) and call solve.
+
+## reCAPTCHA audio challenge
+
+reCAPTCHA v2 offers an audio challenge for people who cannot see the pictures: the headphones
+button swaps the grid for a short recording of a few spoken words, an answer box and Verify.
+With a speech-to-text server, the solver can answer it:
+
+1. Start a server that speaks the OpenAI transcription API (`POST /v1/audio/transcriptions`).
+   The compose file has one, [speaches](https://github.com/speaches-ai/speaches) (faster-whisper),
+   in the `captcha` profile next to Ollama, set up for an NVIDIA GPU:
+
+   ```bash
+   docker compose --profile captcha up -d
+   # download the model once
+   docker compose exec api curl -fsS -X POST http://whisper:8000/v1/models/Systran/faster-whisper-small
+   ```
+
+   Without a GPU, change its image to `ghcr.io/speaches-ai/speaches:latest-cpu` and delete its
+   `deploy` block; `faster-whisper-small` is quick enough on CPU for clips this short. Any other
+   compatible server works (faster-whisper-server, whisper.cpp server, LocalAI, a hosted endpoint
+   with `CAPTCHA_STT_MODEL=whisper-1`).
+
+2. In `.env`:
+
+   ```bash
+   CAPTCHA_AUDIO_FALLBACK=true        # or "first" to skip the picture grid
+   CAPTCHA_STT_URL=http://whisper:8000/v1
+   CAPTCHA_STT_MODEL=Systran/faster-whisper-small
+   # CAPTCHA_STT_API_KEY=             # sent as a Bearer token if set
+   # CAPTCHA_STT_TIMEOUT_MS=30000
+   ```
+
+3. `docker compose up -d --build api`
+
+With `true`, the audio challenge is tried when the picture rounds end unsolved (or when the
+challenge shows no grid); with `first`, it is used straight after the checkbox and the grid is
+never shown to the vision model. Nothing changes while `CAPTCHA_STT_URL` is empty.
+
+How it works: the headphones button is pressed, the MP3 is fetched from inside Google's challenge
+frame, sent to the server, and the transcript (lower case, no punctuation) typed into the answer
+box before Verify. Google often wants two or three correct answers in a row ("Multiple correct
+solutions required"); each new recording counts as a round, up to `maxRounds`. If nothing was
+heard, the reload button asks for another recording. `solved` comes from the checkbox's tick, which
+comes with the `g-recaptcha-response` token. Clicks are plain and straight, whatever
+`CAPTCHA_IRREGULAR_MOUSE` says.
+
+Google often refuses the audio challenge to browsers it does not trust ("Your computer or
+network may be sending automated queries", "Try again later"). The solver then stops at once and
+returns `failed` with Google's words in `message`. It does not retry or try to get around it;
+that browser or IP has to wait.
 
 ## Mouse movement
 
@@ -152,12 +218,13 @@ the piece's outline (the model is asked only if nothing matches).
 
 ### Widgets worked from the page
 
-These widgets' structure is known, so less is left to the model. hCaptcha and GeeTest still run only
-on approved domains; MTCaptcha is a text CAPTCHA and runs everywhere, like other text CAPTCHAs.
+These widgets' structure is known, so less is left to the model. hCaptcha, GeeTest, Tencent and
+Lemin still run only on approved domains; MTCaptcha is a text CAPTCHA and runs everywhere, like other text CAPTCHAs.
 
 - **hCaptcha**: the checkbox inside hCaptcha's frame is ticked directly. A token straight away is
   `solved`. Otherwise the picture challenge opens. Its instruction is read from the frame and given
   to the model with the picture, so the model only has to find things:
+
   - "Drag ..." ("the matching puzzle piece into the gap", "each character to its matching
     character"): the model points to the piece and then to where it goes, and the piece is dragged
     there. For "each" or "all" it is asked again after every drag until it says none is left.
@@ -167,12 +234,58 @@ on approved domains; MTCaptcha is a text CAPTCHA and runs everywhere, like other
   Then the frame's own button (Next / Verify / Skip) is pressed and the next picture is answered
   the same way, up to `maxRounds`. `solved` comes from hCaptcha's `h-captcha-response` token. If no
   challenge of this shape is open, the generic solver takes over.
+
 - **MTCaptcha**: waits until the real picture has loaded (it shows a blank one first), reads it,
   types the answer into MTCaptcha's box and waits for its `mtcaptcha-verifiedtoken`.
 - **GeeTest v3**: "Click to verify", then the hole is read from GeeTest's own canvases (the picture
   with and without it) and the slider dragged that far; no model is needed. `solved` comes from
   GeeTest's own `geetest_validate` field. When GeeTest shows "Network failure" its check is used up;
   the result says to reload the page for a new one.
+- **GeeTest v4** (class names like `geetest_box_59561f78 geetest_box`): "Click to verify", then by
+  challenge type. _Slide_: the background (with the real hole and decoys of other shapes) and the
+  piece are read from GeeTest's own images, and the hole with the piece's outline is found; no
+  model. The slider is dragged straight there and the piece's real place is checked before
+  letting go. _Icon / word_ ("click in order") and _nine_ (3x3 pictures): the model gets the
+  instruction with its small icons and the picture in one shot and points at each thing; then OK.
+  Match and gobang are reported as `unsupported`. `solved` comes from the `geetest_success` class.
+  Tried live on 2captcha's demo: the piece lands on the right hole to the pixel, but GeeTest
+  answers "Please try again", because it judges the drag; the result says so.
+- **Tencent CAPTCHA** (TCaptcha, a popup frame from `turing.captcha.qcloud.com`): once the site has
+  opened it. _Slide_: the piece's outline is taken from what changes when the slider moves a little,
+  and the hole of that shape is found in the picture (the model only if none fits); the piece is
+  dragged there. _Click_ ("请依次点击" with small icons, or a written instruction): the model points
+  at each thing in order, then the confirm button (确定) is pressed. The ticket goes to the site's
+  own callback; `solved` is Tencent's success cover, or the popup closing without a failure. Both
+  were solved live with Tencent's test AppIds.
+- **Lemin cropped CAPTCHA** (`#lemin-cropped-captcha`, fields `lemin_answer` and
+  `lemin_challenge_id`): the model points at the loose piece and at the gap, and the piece is
+  dragged there; `solved` is `lemin_answer` being filled. The site's form is not sent. Lemin's
+  service was not serving its widget when this was written, so this follows its known markup and
+  is tested only against a stand-in.
+
+Drags and clicks in these widgets are plain and straight. Where a widget rejects a correctly placed
+drag, it is judging how the pointer moved; the solver reports that and does not try to get past it.
+
+## AWS WAF and Yandex SmartCaptcha
+
+- **AWS WAF CAPTCHA** (`aws_waf`): found from AWS's own script (`*.awswaf.com`) and its container
+  (`#captcha-container` or an `awswaf` element). It runs only on `CAPTCHA_PUZZLE_DOMAINS`: the
+  widget is a site's bot wall, so getting past it is for sites you own or may automate; elsewhere
+  the result is `not_allowed` and nothing is clicked. On the interstitial it presses Begin. The
+  instruction is read from the page and given to the model with the picture: for "choose all the
+  ..." the model points to each matching picture, which is clicked; for "how many ..." it counts
+  and the number is typed in. Then Confirm. `solved` comes from a new `aws-waf-token` cookie or
+  the widget closing. The audio puzzle is reported as `unsupported`.
+- **Yandex SmartCaptcha** (`yandex`): the "I'm not a robot" checkbox in Yandex's frame is ticked on
+  any domain, because that is a single click with no answer worked out; a token in `smart-token`
+  straight away is `solved`. If Yandex then opens a picture challenge, it is answered only on
+  `CAPTCHA_PUZZLE_DOMAINS` (otherwise `not_allowed`). For "click the pictures in this order" the
+  model sees the strip of outlines and the picture together and points to the objects in order;
+  points outside the picture are dropped, then Submit is pressed. Sliders are `unsupported`.
+
+Both were built from the published integration (AWS's `AwsWafCaptcha` JavaScript API, Yandex's
+`smart-token` field and frames) and tested against stand-in widgets; neither has been run against
+the real widget yet, so expect to adjust selectors the first time one is met live (`CAPTCHA_DEBUG=true`).
 
 ## Use responsibly
 

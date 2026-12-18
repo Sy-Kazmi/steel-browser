@@ -40,6 +40,13 @@ services:
       # Solve CAPTCHAs as pages load in every session, and sites where that never happens.
       - CAPTCHA_AUTO_SOLVE=${CAPTCHA_AUTO_SOLVE:-false}
       - CAPTCHA_AUTO_SKIP_DOMAINS=${CAPTCHA_AUTO_SKIP_DOMAINS:-}
+      # reCAPTCHA audio challenge through a speech-to-text server: true = when the picture grid
+      # fails, first = instead of the grid. Off unless CAPTCHA_STT_URL is set too.
+      - CAPTCHA_AUDIO_FALLBACK=${CAPTCHA_AUDIO_FALLBACK:-false}
+      - CAPTCHA_STT_URL=${CAPTCHA_STT_URL:-}
+      - CAPTCHA_STT_MODEL=${CAPTCHA_STT_MODEL:-Systran/faster-whisper-small}
+      - CAPTCHA_STT_API_KEY=${CAPTCHA_STT_API_KEY:-}
+      - CAPTCHA_STT_TIMEOUT_MS=${CAPTCHA_STT_TIMEOUT_MS:-30000}
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:3000/v1/health"]
       interval: 10s
@@ -107,8 +114,31 @@ services:
     #           count: all
     #           capabilities: [gpu]
 
+  # Optional local speech-to-text for the reCAPTCHA audio challenge (OpenAI-compatible
+  # /v1/audio/transcriptions). Set CAPTCHA_STT_URL=http://whisper:8000/v1, then:
+  #   docker compose --profile captcha up -d
+  #   docker compose exec api curl -fsS -X POST http://whisper:8000/v1/models/Systran/faster-whisper-small
+  # Without an NVIDIA GPU, use the :latest-cpu image and delete the deploy block.
+  whisper:
+    image: ghcr.io/speaches-ai/speaches:latest-cuda
+    profiles: ["captcha"]
+    expose:
+      - "8000"
+    volumes:
+      - whisper:/home/ubuntu/.cache/huggingface/hub
+    restart: unless-stopped
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
 volumes:
   ollama:
+    driver: local
+  whisper:
     driver: local
   logs:
     driver: local

@@ -10,6 +10,10 @@ import {
   solvePuzzle,
   successMessages,
 } from "./puzzle.js";
+import { audioMode, recaptchaAudio } from "./recaptcha-audio.js";
+import { geetestV4State, solveGeetestV4 } from "./geetest4.js";
+import { leminWidget, solveLemin } from "./lemin.js";
+import { solveTencent, tencentChallenge } from "./tencent.js";
 import { parseText, type AskVision } from "./vlm.js";
 import {
   geetestV3State,
@@ -19,6 +23,8 @@ import {
   solveMtcaptcha,
   startHcaptcha,
 } from "./widgets.js";
+import { awsWafLook, solveAwsWaf } from "./awswaf.js";
+import { solveYandex, yandexPresent } from "./yandex.js";
 
 export type CaptchaKind =
   | "recaptcha_v2"
@@ -29,6 +35,8 @@ export type CaptchaKind =
   | "proof_of_work"
   | "text"
   | "mtcaptcha"
+  | "aws_waf"
+  | "yandex"
   | "puzzle"
   | "none";
 
@@ -292,7 +300,9 @@ export async function detectCaptcha(page: Page): Promise<CaptchaKind> {
   // Invisible v2 and v3 look alike until a picture challenge opens.
   if (anchors.length) return (await openChallenge(page)) ? "recaptcha_v2" : "recaptcha_invisible";
   if (frames.some((f) => /hcaptcha\.com\/captcha/.test(f.url()))) return "hcaptcha";
+  if (await yandexPresent(page)) return "yandex";
   if (frames.some((f) => /challenges\.cloudflare\.com/.test(f.url()))) return "turnstile";
+  if (await awsWafLook(page)) return "aws_waf";
   if (await proofOfWork(page)) return "proof_of_work";
   if (await isPressAndHold(page)) return "press_and_hold";
   if (await mtcaptchaFrame(page)) return "mtcaptcha";
@@ -314,6 +324,12 @@ export async function solveCaptcha(
       return solveTextCaptcha(page, ask, options);
     case "mtcaptcha":
       return { kind, ...(await solveMtcaptcha(page, ask, options.maxRounds)) };
+    case "aws_waf":
+    case "yandex": {
+      const puzzle = { maxRounds: options.maxRounds, domains: options.puzzleDomains ?? [] };
+      const solve = kind === "aws_waf" ? solveAwsWaf : solveYandex;
+      return { kind, ...(await solve(page, ask, puzzle)) };
+    }
     case "hcaptcha":
     case "puzzle": {
       const domains = options.puzzleDomains ?? [];
@@ -321,6 +337,17 @@ export async function solveCaptcha(
       if (!isDomainAllowed(page.url(), domains))
         return { kind, ...(await solvePuzzle(page, ask, puzzle)) };
       // Widgets with a known structure are worked from the page, not from pictures.
+      // GeeTest v4 first: it also has a .geetest_holder, which the v3 check looks for.
+      if (kind === "puzzle" && (await geetestV4State(page)) !== null) {
+        return { kind, ...(await solveGeetestV4(page, ask, options.maxRounds)) };
+      }
+      if (kind === "puzzle" && (await tencentChallenge(page))) {
+        const answered = await solveTencent(page, ask, options.maxRounds);
+        if (answered) return { kind, ...answered };
+      }
+      if (kind === "puzzle" && (await leminWidget(page))) {
+        return { kind, ...(await solveLemin(page, ask, options.maxRounds)) };
+      }
       if (kind === "puzzle" && (await geetestV3State(page)) !== null) {
         return { kind, ...(await solveGeetestV3(page, options.maxRounds)) };
       }
@@ -537,6 +564,10 @@ async function solveRecaptchaV2(
     await sleep(2_500);
   }
   if (await anchorChecked(anchor)) return result("solved", 0, "Passed on the checkbox alone.");
+  // CAPTCHA_AUDIO_FALLBACK=first: answer the audio challenge instead of the picture grid.
+  const audioFirst =
+    audioMode() === "first" ? await recaptchaAudio(page, anchor, options.maxRounds) : null;
+  if (audioFirst) return result(audioFirst.status, audioFirst.rounds, audioFirst.message);
 
   let lastError = "";
   for (let round = 1; round <= options.maxRounds; round++) {
@@ -565,12 +596,15 @@ async function solveRecaptchaV2(
       const grid = await challenge
         .waitForSelector("#rc-imageselect-target table", { timeout: 10_000 })
         .catch(() => null);
-      if (!grid)
+      if (!grid) {
+        const audio = await recaptchaAudio(page, anchor, options.maxRounds);
+        if (audio) return result(audio.status, round - 1 + audio.rounds, audio.message);
         return result(
           "failed",
           round - 1,
           "This challenge type (for example audio) is not supported.",
         );
+      }
 
       const instruction = await challenge
         .$eval(".rc-imageselect-instructions", (el) =>
@@ -668,6 +702,9 @@ async function solveRecaptchaV2(
 
     if (await anchorChecked(anchor)) return result("solved", round, `Solved in ${round} round(s).`);
   }
+  // CAPTCHA_AUDIO_FALLBACK=true: the picture grid was not solved, try the audio challenge.
+  const audio = await recaptchaAudio(page, anchor, options.maxRounds);
+  if (audio) return result(audio.status, options.maxRounds + audio.rounds, audio.message);
   return result(
     "failed",
     options.maxRounds,
