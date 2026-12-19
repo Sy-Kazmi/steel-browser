@@ -13,6 +13,7 @@ import { audioMode, recaptchaAudio } from "./recaptcha-audio.js";
 import { geetestV4State, solveGeetestV4 } from "./geetest4.js";
 import { pressAndHold } from "./hold.js";
 import { leminWidget, solveLemin } from "./lemin.js";
+import { rotateWidget, solveRotate } from "./rotate.js";
 import { solveTencent, tencentChallenge } from "./tencent.js";
 import { parseText, type AskVision } from "./vlm.js";
 import {
@@ -306,6 +307,8 @@ export async function detectCaptcha(page: Page): Promise<CaptchaKind> {
   if (await mtcaptchaFrame(page)) return "mtcaptcha";
   if (await markTextCaptcha(page)) return "text";
   if (await findPuzzle(page)) return "puzzle";
+  // A rotate widget may carry no CAPTCHA wording at all; its turn buttons give it away.
+  if (await rotateWidget(page)) return "puzzle";
   return "none";
 }
 
@@ -342,6 +345,9 @@ export async function solveCaptcha(
       if (kind === "puzzle" && (await tencentChallenge(page))) {
         const answered = await solveTencent(page, ask, options.maxRounds);
         if (answered) return { kind, ...answered };
+      }
+      if (kind === "puzzle" && (await rotateWidget(page))) {
+        return { kind, ...(await solveRotate(page, ask, options.maxRounds)) };
       }
       if (kind === "puzzle" && (await leminWidget(page))) {
         return { kind, ...(await solveLemin(page, ask, options.maxRounds)) };
