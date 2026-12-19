@@ -14,7 +14,10 @@ CAPTCHA images are sent to a third-party solving service.
 | MTCaptcha (`mtcaptcha`) | Yes | The model reads the picture in MTCaptcha's frame; the answer is typed in and MTCaptcha checks it itself. A wrong reading brings a new picture, which is read again. |
 | hCaptcha (checkbox + picture challenge) | On approved domains | See "Widgets worked from the page" below. |
 | GeeTest v3, GeeTest v4 (slide, icon/word click, nine, gobang, IconCrush, No CAPTCHA), Tencent (slide, click), Lemin cropped | On approved domains | See "Widgets worked from the page" below. GeeTest and Lemin often judge the drag itself; see there. |
-| Other visual puzzles (rotate, other click-in-order and sliders) | On approved domains | The generic puzzle solver below. |
+| Rotate CAPTCHA (a picture with "Rotate left/right" buttons and Check) | On approved domains | The picture is drawn at 12 turns, numbered, and the model says which stands upright; then the widget's own steps around it. One click is measured, the buttons are clicked that many times, then Check. Passed 2captcha's demo 3/3 with qwen3-vl:8b. Sliders that turn a picture are not covered. |
+| Click in order on one picture ("Select in this order" icons inside the picture, e.g. 2captcha ClickCaptcha) | On approved domains | The generic puzzle solver below (passed 2captcha's demo). |
+| Other visual puzzles (other click-in-order and sliders) | On approved domains | The generic puzzle solver below. |
+| KeyCAPTCHA, CutCaptcha, Prosopo | No | KeyCAPTCHA was shut down; no live CutCaptcha or Prosopo widget could be found to build against (the public demos use a dummy key or never start). |
 | AWS WAF CAPTCHA (`aws_waf`: "choose all the ...", "how many ...") | On approved domains | See "AWS WAF and Yandex SmartCaptcha" below. The audio puzzle is `unsupported`. |
 | Yandex SmartCaptcha (`yandex`) | Checkbox anywhere; pictures on approved domains | See "AWS WAF and Yandex SmartCaptcha" below. Sliders are `unsupported`. |
 | Friendly Captcha, ALTCHA (`proof_of_work`) | Yes | Clicks the widget to start it (both wait for a click), then waits up to two minutes for the browser's calculation. If ALTCHA asks for a code from an image, the model reads it, types it and presses Verify. |
