@@ -45,6 +45,8 @@ const GT4_STATE = `(() => {
   if (all(".geetest_captcha, .geetest_holder, .geetest_btn_click").some((el) => /geetest_success/.test(el.className))) return "done";
   // "No CAPTCHA" passes without a challenge; its success mark sits on another element.
   if (all('[class*="geetest_success"], [class*="geetest_lock_success"]').some((el) => el.getBoundingClientRect().width > 0)) return "done";
+  // Gobang (and possibly others) only say so in the tip next to the button.
+  if (all(".geetest_tip").some((el) => /success|成功/i.test(el.innerText || ""))) return "done";
   const shown = (el) => { if (!el) return false; const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.visibility !== "hidden" && s.display !== "none" && Number(s.opacity) > 0.05; };
   const err = all(".geetest_err_tips, .geetest_error_tips").find((el) => shown(el) && (el.innerText || "").trim());
   if (err) return "error";
@@ -329,19 +331,19 @@ async function readBoard(page: Page): Promise<Cell[]> {
   return ((await page.evaluate(BOARD).catch(() => [])) as Cell[]) ?? [];
 }
 
-/** Gobang: drag the picture into the gap. Returns false when the board gives no move. */
+/**
+ * Gobang: "click and drop" is two clicks, the picture and then the gap (live on geetest.com a
+ * drag is not taken). Returns false when the board gives no move.
+ */
 async function gobang(page: Page): Promise<boolean> {
   const plan = planGobang(await readBoard(page));
   if (debug) console.log(`[captcha]   geetest v4 gobang: ${plan ? `(${plan.from.row},${plan.from.col}) -> (${plan.to.row},${plan.to.col})` : "no move"}`);
   if (!plan) return false;
-  await page.mouse.move(plan.from.x, plan.from.y, { steps: 10 });
-  await page.mouse.down();
-  try {
-    await sleep(150);
-    await page.mouse.move(plan.to.x, plan.to.y, { steps: 25 });
-    await sleep(200);
-  } finally {
-    await page.mouse.up();
+  for (const c of [plan.from, plan.to]) {
+    await page.mouse.move(c.x, c.y, { steps: 12 });
+    await sleep(120);
+    await page.mouse.click(c.x, c.y);
+    await sleep(400);
   }
   return true;
 }
@@ -370,8 +372,11 @@ async function refresh(page: Page): Promise<boolean> {
   return true;
 }
 
-/** True when one of the instruction's small icons failed to load (the model cannot read it). */
-const ICON_MISSING = `[...document.querySelectorAll(".geetest_box .geetest_ques_tips img")].some((i) => i.complete && i.naturalWidth === 0)`;
+/**
+ * Positions (1-based) of the instruction's small icons that failed to load. GeeTest's own server
+ * sometimes fails one; the model is told which, and that it is the picture's left-over object.
+ */
+const ICONS_MISSING = `[...document.querySelectorAll(".geetest_box .geetest_ques_tips img")].map((i, n) => (i.complete && i.naturalWidth === 0 ? n + 1 : 0)).filter(Boolean)`;
 
 const XY = "Coordinates go from 0 to 1000, measured from the top left of the picture.";
 
@@ -409,6 +414,12 @@ async function clickAnswers(
     clip: { ...shotBox, x: shotBox.x + left, y: shotBox.y + scrollTop, scale },
   })) as string;
   const instruction = ((await page.evaluate(INSTRUCTION).catch(() => "")) as string) || "";
+  const missing = kind === "click" ? (((await page.evaluate(ICONS_MISSING).catch(() => [])) as number[]) ?? []) : [];
+  if (missing.length > 1) return "More than one of GeeTest's instruction icons did not load.";
+  const gap = missing.length
+    ? ` Icon number ${missing[0]} at the top did not load and shows as a blank box: it is the one ` +
+      `object in the big picture that is none of the other icons; use it for position ${missing[0]}.`
+    : "";
   const question =
     kind === "nine"
       ? `This CAPTCHA's instruction is "${instruction}", with a small example picture at the top. ` +
@@ -416,7 +427,7 @@ async function clickAnswers(
         `Reply with only x,y; x,y. ${XY}`
       : `This CAPTCHA's instruction is "${instruction}". The small icons or characters at the top ` +
         `must be clicked in the big picture below, in the order shown (left to right). ` +
-        `Point to the center of each one in the big picture, in that order. Reply with only x,y; x,y. ${XY}`;
+        `Point to the center of each one in the big picture, in that order.${gap} Reply with only x,y; x,y. ${XY}`;
   const reply = await ask(question, image, { maxTokens: 160 });
   if (debug)
     console.log(`[captcha]   geetest v4 ${kind}: "${instruction}" -> ${reply.slice(0, 120)}`);
@@ -509,8 +520,6 @@ export async function solveGeetestV4(
       if (!(await gobang(page))) unreadable = "No move completes a line of five on GeeTest's board.";
     } else if (state === "match") {
       if (!(await match(page))) unreadable = "No swap makes three in a row on GeeTest's board.";
-    } else if (state === "click" && (await page.evaluate(ICON_MISSING).catch(() => false))) {
-      unreadable = "One of GeeTest's instruction icons did not load.";
     } else {
       unreadable = await clickAnswers(page, ask, state);
     }
