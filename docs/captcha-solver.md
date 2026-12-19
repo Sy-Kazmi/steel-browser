@@ -13,7 +13,7 @@ CAPTCHA images are sent to a third-party solving service.
 | reCAPTCHA v2 ("I'm not a robot" + picture grid) | Yes | Ticks the box; for each picture round the model picks the matching tiles, then Verify. Handles "click until none are left" rounds. Optionally the audio challenge instead (see "reCAPTCHA audio challenge"). |
 | MTCaptcha (`mtcaptcha`) | Yes | The model reads the picture in MTCaptcha's frame; the answer is typed in and MTCaptcha checks it itself. A wrong reading brings a new picture, which is read again. |
 | hCaptcha (checkbox + picture challenge) | On approved domains | See "Widgets worked from the page" below. |
-| GeeTest v3, GeeTest v4 (slide, icon/word click, nine), Tencent (slide, click), Lemin cropped | On approved domains | See "Widgets worked from the page" below. GeeTest and Lemin often judge the drag itself; see there. |
+| GeeTest v3, GeeTest v4 (slide, icon/word click, nine, gobang, IconCrush, No CAPTCHA), Tencent (slide, click), Lemin cropped | On approved domains | See "Widgets worked from the page" below. GeeTest and Lemin often judge the drag itself; see there. |
 | Other visual puzzles (rotate, other click-in-order and sliders) | On approved domains | The generic puzzle solver below. |
 | AWS WAF CAPTCHA (`aws_waf`: "choose all the ...", "how many ...") | On approved domains | See "AWS WAF and Yandex SmartCaptcha" below. The audio puzzle is `unsupported`. |
 | Yandex SmartCaptcha (`yandex`) | Checkbox anywhere; pictures on approved domains | See "AWS WAF and Yandex SmartCaptcha" below. Sliders are `unsupported`. |
@@ -261,7 +261,14 @@ Lemin still run only on approved domains; MTCaptcha is a text CAPTCHA and runs e
   model. The slider is dragged straight there and the piece's real place is checked before
   letting go. _Icon / word_ ("click in order") and _nine_ (3x3 pictures): the model gets the
   instruction with its small icons and the picture in one shot and points at each thing; then OK.
-  Match and gobang are reported as `unsupported`. `solved` comes from the `geetest_success` class.
+  _Gobang_ ("line up five", class `geetest_winlinze`, 5x5) and _match_ ("IconCrush", line up three,
+  3x3): every cell names its picture in the page (a background image, or a `geetest_item_K` class),
+  so the move is worked out with no model: the one drag of a spare picture into the gap of a line of
+  four, or the one swap of two neighbours that makes three in a row. _No CAPTCHA_: GeeTest judges
+  the click alone; the solver waits for its success mark. A challenge that cannot be read (pictures
+  not loaded, an instruction icon missing, the model finding nothing, no move on the board) is
+  swapped for a new one with GeeTest's refresh button, up to `maxRounds`. Other types are reported
+  as `unsupported`. `solved` comes from the `geetest_success` class.
   Tried live on 2captcha's demo: the piece lands on the right hole to the pixel, but GeeTest
   answers "Please try again", because it judges the drag; the result says so.
 - **Tencent CAPTCHA** (TCaptcha, a popup frame from `turing.captcha.qcloud.com`): once the site has

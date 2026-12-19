@@ -10,7 +10,14 @@ import type { AskVision } from "./vlm.js";
  *    hole is found from the widget's own two images, by the piece's outline; no model.
  *  - icon / word: "click the icons in order"; the model points at them in the picture.
  *  - nine: a 3x3 grid of pictures to pick from; the model points at the ones that match.
- *  - match / gobang and others: not handled, the solver says so.
+ *  - gobang ("winlinze", line up five): a 5x5 board; each cell names its picture, so the one
+ *    drag that completes a line of five is worked out; no model.
+ *  - match ("IconCrush", line up three): a 3x3 board; the one swap of neighbours that makes
+ *    three in a row is worked out from the cells' picture classes; no model.
+ *  - "No CAPTCHA": GeeTest decides from the click alone; the solver waits for its success.
+ *  - others: not handled, the solver says so.
+ * A challenge that cannot be read (pictures not loaded, an instruction icon missing) is refreshed
+ * with GeeTest's own refresh button and tried again, up to maxRounds.
  * Drags and clicks are plain and straight. GeeTest also judges how the pointer moves; a site that
  * wants more than that fails here and the message says so. Page code is kept in strings so
  * bundlers cannot inject helpers that do not exist inside the page.
@@ -24,6 +31,8 @@ export type GeetestV4State =
   | "slide"
   | "click"
   | "nine"
+  | "gobang"
+  | "match"
   | "other"
   | "loading"
   | "done"
@@ -34,6 +43,8 @@ const GT4_STATE = `(() => {
   if (!document.querySelector(".geetest_btn_click, .geetest_box_wrap")) return null;
   const all = (sel) => [...document.querySelectorAll(sel)];
   if (all(".geetest_captcha, .geetest_holder, .geetest_btn_click").some((el) => /geetest_success/.test(el.className))) return "done";
+  // "No CAPTCHA" passes without a challenge; its success mark sits on another element.
+  if (all('[class*="geetest_success"], [class*="geetest_lock_success"]').some((el) => el.getBoundingClientRect().width > 0)) return "done";
   const shown = (el) => { if (!el) return false; const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.visibility !== "hidden" && s.display !== "none" && Number(s.opacity) > 0.05; };
   const err = all(".geetest_err_tips, .geetest_error_tips").find((el) => shown(el) && (el.innerText || "").trim());
   if (err) return "error";
@@ -44,6 +55,8 @@ const GT4_STATE = `(() => {
   const kind = item.className;
   if (/geetest_slide/.test(kind)) return shown(box.querySelector(".geetest_slice_bg, .geetest_slice")) ? "slide" : "loading";
   if (/geetest_nine/.test(kind)) return "nine";
+  if (/geetest_winlinze/.test(kind)) return "gobang";
+  if (/geetest_match/.test(kind)) return "match";
   if (/geetest_(icon|word|space|phrase|click)/.test(kind)) return "click";
   return "other";
 })()`;
@@ -217,6 +230,149 @@ async function slide(page: Page, round: number): Promise<boolean> {
   return true;
 }
 
+/** A board cell: its picture (null when empty) and its center in page pixels. */
+export interface Cell {
+  row: number;
+  col: number;
+  pic: string | null;
+  x: number;
+  y: number;
+}
+
+/**
+ * Gobang: one drag of a picture into an empty cell that leaves five identical pictures in a row,
+ * a column or a diagonal. The picture moved comes from outside that line. Null when there is none.
+ */
+export function planGobang(cells: Cell[]): { from: Cell; to: Cell } | null {
+  const n = Math.round(Math.sqrt(cells.length));
+  if (n < 3 || n * n !== cells.length) return null;
+  const at = (r: number, c: number) => cells.find((x) => x.row === r && x.col === c)!;
+  const lines: Cell[][] = [];
+  for (let i = 0; i < n; i++) {
+    lines.push([...Array(n).keys()].map((j) => at(i, j)));
+    lines.push([...Array(n).keys()].map((j) => at(j, i)));
+  }
+  lines.push([...Array(n).keys()].map((j) => at(j, j)));
+  lines.push([...Array(n).keys()].map((j) => at(j, n - 1 - j)));
+  for (const line of lines) {
+    const empty = line.filter((c) => !c.pic);
+    if (empty.length !== 1) continue;
+    const pics = new Set(line.filter((c) => c.pic).map((c) => c.pic));
+    if (pics.size !== 1) continue;
+    const pic = [...pics][0];
+    const from = cells.find((c) => c.pic === pic && !line.includes(c));
+    if (from) return { from, to: empty[0]! };
+  }
+  return null;
+}
+
+/**
+ * IconCrush: one swap of two neighbouring cells (side by side or one above the other) that
+ * leaves three identical pictures in a row or a column. Null when there is none.
+ */
+export function planMatch(cells: Cell[]): [Cell, Cell] | null {
+  const n = Math.round(Math.sqrt(cells.length));
+  if (n < 3 || n * n !== cells.length) return null;
+  const grid = (list: Cell[]) => {
+    const g: (string | null)[][] = [...Array(n)].map(() => Array(n).fill(null));
+    for (const c of list) g[c.row]![c.col] = c.pic;
+    return g;
+  };
+  const threes = (g: (string | null)[][]) => {
+    for (let i = 0; i < n; i++)
+      for (let j = 0; j + 2 < n; j++) {
+        const r = g[i]![j];
+        if (r && r === g[i]![j + 1] && r === g[i]![j + 2]) return true;
+        const c = g[j]![i];
+        if (c && c === g[j + 1]![i] && c === g[j + 2]![i]) return true;
+      }
+    return false;
+  };
+  for (const a of cells)
+    for (const b of cells) {
+      if (Math.abs(a.row - b.row) + Math.abs(a.col - b.col) !== 1 || a.pic === b.pic) continue;
+      if (a.row * n + a.col > b.row * n + b.col) continue;
+      const g = grid(cells);
+      g[a.row]![a.col] = b.pic;
+      g[b.row]![b.col] = a.pic;
+      if (threes(g)) return [a, b];
+    }
+  return null;
+}
+
+/**
+ * The board of a gobang or match challenge, from the cells' own markup: gobang cells are
+ * geetest_item-R-C (geetest_isEmpty, or a background picture); match cells are geetest_item-X-Y
+ * (X = column, Y = row) holding a picture with a geetest_item_K class.
+ */
+const BOARD = `(() => {
+  const out = [];
+  const center = (el) => { const r = el.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2, r.width]; };
+  for (const el of document.querySelectorAll(".geetest_box .geetest_winlinze .geetest_itemimg")) {
+    const m = el.className.match(/geetest_item-(\\d+)-(\\d+)(?!-)/); if (!m) continue;
+    const [x, y, w] = center(el); if (!w) continue;
+    const pic = /geetest_isEmpty/.test(el.className) ? null : ((getComputedStyle(el).backgroundImage.match(/url\\("?([^")]*)"?\\)/) || [])[1] || "?");
+    out.push({ row: +m[1], col: +m[2], pic, x, y });
+  }
+  if (out.length) return out;
+  for (const el of document.querySelectorAll(".geetest_box .geetest_match .geetest_backimg")) {
+    const m = el.className.match(/geetest_item-(\\d+)-(\\d+)(?!-)/); if (!m) continue;
+    const img = el.querySelector('[class*="geetest_item_"]');
+    const k = img && (img.className.match(/geetest_item_(\\d+)/) || [])[1];
+    const [x, y, w] = center(el); if (!w) continue;
+    out.push({ row: +m[2], col: +m[1], pic: k != null ? "k" + k : ((img && getComputedStyle(img).backgroundImage) || null), x, y });
+  }
+  return out;
+})()`;
+
+async function readBoard(page: Page): Promise<Cell[]> {
+  return ((await page.evaluate(BOARD).catch(() => [])) as Cell[]) ?? [];
+}
+
+/** Gobang: drag the picture into the gap. Returns false when the board gives no move. */
+async function gobang(page: Page): Promise<boolean> {
+  const plan = planGobang(await readBoard(page));
+  if (debug) console.log(`[captcha]   geetest v4 gobang: ${plan ? `(${plan.from.row},${plan.from.col}) -> (${plan.to.row},${plan.to.col})` : "no move"}`);
+  if (!plan) return false;
+  await page.mouse.move(plan.from.x, plan.from.y, { steps: 10 });
+  await page.mouse.down();
+  try {
+    await sleep(150);
+    await page.mouse.move(plan.to.x, plan.to.y, { steps: 25 });
+    await sleep(200);
+  } finally {
+    await page.mouse.up();
+  }
+  return true;
+}
+
+/** IconCrush: click one picture, then its neighbour, to swap them. False when there is no swap. */
+async function match(page: Page): Promise<boolean> {
+  const plan = planMatch(await readBoard(page));
+  if (debug) console.log(`[captcha]   geetest v4 match: ${plan ? `(${plan[0].row},${plan[0].col}) <-> (${plan[1].row},${plan[1].col})` : "no swap"}`);
+  if (!plan) return false;
+  for (const c of plan) {
+    await page.mouse.move(c.x, c.y, { steps: 12 });
+    await sleep(120);
+    await page.mouse.click(c.x, c.y);
+    await sleep(400);
+  }
+  return true;
+}
+
+/** Press GeeTest's own refresh button for a new challenge. */
+async function refresh(page: Page): Promise<boolean> {
+  const at = (await page.evaluate(CENTER(".geetest_box .geetest_refresh"))) as [number, number] | null;
+  if (!at) return false;
+  await page.mouse.move(at[0], at[1], { steps: 8 });
+  await page.mouse.click(at[0], at[1]);
+  await sleep(1_500);
+  return true;
+}
+
+/** True when one of the instruction's small icons failed to load (the model cannot read it). */
+const ICON_MISSING = `[...document.querySelectorAll(".geetest_box .geetest_ques_tips img")].some((i) => i.complete && i.naturalWidth === 0)`;
+
 const XY = "Coordinates go from 0 to 1000, measured from the top left of the picture.";
 
 /**
@@ -325,8 +481,10 @@ export async function solveGeetestV4(
       if (!button) return result("failed", round - 1, "GeeTest's start button was not found.");
       await button.click();
     }
-    state = await waitFor(page, ["slide", "click", "nine", "other", "done", "error"], 8_000);
-    if (state === "done") return result("solved", round - 1, `Solved in ${round - 1} round(s).`);
+    state = await waitFor(page, ["slide", "click", "nine", "gobang", "match", "other", "done", "error"], 8_000);
+    // "No CAPTCHA": no challenge opens; GeeTest checks the click and marks success a moment later.
+    if (state === "loading" || state === "idle") state = await waitFor(page, ["slide", "click", "nine", "gobang", "match", "other", "done", "error"], 8_000);
+    if (state === "done") return result("solved", round - 1, round - 1 ? `Solved in ${round - 1} round(s).` : "GeeTest accepted the click (no challenge).");
     if (state === "error") return failure(round - 1);
     if (state === "other" || state === "loading" || state === "idle" || state === null) {
       const kind = (await page
@@ -339,16 +497,27 @@ export async function solveGeetestV4(
         round - 1,
         `This GeeTest v4 challenge${
           kind ? ` (${kind.replace("geetest_", "")})` : ""
-        } is not supported; slide, icon, word and nine-picture challenges are.`,
+        } is not supported; slide, icon, word, nine-picture, gobang and match challenges are.`,
       );
     }
+    // A challenge that cannot be read is swapped for a new one (GeeTest's refresh), not given up on.
+    let unreadable: string | null = null;
     if (state === "slide") {
       slides++;
-      if (!(await slide(page, round)))
-        return result("failed", round - 1, "GeeTest's slide pictures could not be read.");
+      if (!(await slide(page, round))) unreadable = "GeeTest's slide pictures could not be read.";
+    } else if (state === "gobang") {
+      if (!(await gobang(page))) unreadable = "No move completes a line of five on GeeTest's board.";
+    } else if (state === "match") {
+      if (!(await match(page))) unreadable = "No swap makes three in a row on GeeTest's board.";
+    } else if (state === "click" && (await page.evaluate(ICON_MISSING).catch(() => false))) {
+      unreadable = "One of GeeTest's instruction icons did not load.";
     } else {
-      const problem = await clickAnswers(page, ask, state);
-      if (problem) return result("failed", round - 1, problem);
+      unreadable = await clickAnswers(page, ask, state);
+    }
+    if (unreadable) {
+      if (debug) console.log(`[captcha]   geetest v4 round ${round}: ${unreadable} Refreshing.`);
+      if (round === maxRounds || !(await refresh(page))) return result("failed", round, unreadable);
+      continue;
     }
     const after = await waitFor(page, ["done", "error"], 4_000);
     if (after === "done") return result("solved", round, `Solved in ${round} round(s).`);
