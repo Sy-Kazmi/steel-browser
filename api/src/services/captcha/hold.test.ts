@@ -39,12 +39,14 @@ describe.skipIf(!chrome)("press and hold", () => {
   afterAll(async () => {
     await browser?.close();
   });
-  const serve = async (body: string): Promise<Page> => {
+  const serve = async (body: string, routes: Record<string, string> = {}): Promise<Page> => {
     const page = await browser.newPage();
     await page.setViewport({ width: 1000, height: 800 });
     await page.setRequestInterception(true);
     page.on("request", (req: HTTPRequest) =>
-      req.url().startsWith("https://mine.test/")
+      routes[req.url()] !== undefined
+        ? req.respond({ contentType: "text/html", body: routes[req.url()] })
+        : req.url().startsWith("https://mine.test/")
         ? req.respond({ contentType: "text/html", body })
         : req.abort(),
     );
@@ -89,5 +91,32 @@ describe.skipIf(!chrome)("press and hold", () => {
     const result = await pressAndHold(page, { domains: ["other.test"] });
     expect(result.status).toBe("not_allowed");
     expect(await page.evaluate("window.downs")).toBe(0);
+  });
+
+  it("holds the button inside HUMAN's full-window frame, not the frame's middle", async () => {
+    // As on carsales: iframe#px-captcha-modal covers the window; the button is lower inside it.
+    const modal = `<!doctype html><body style="margin:0">
+      <div style="height:330px">Before we continue... Press &amp; Hold to confirm you are a human.</div>
+      <div id="px-captcha" style="margin-left:135px;width:530px;height:100px;background:#eee"></div>
+      <script>
+        window.downs = []; let timer = null;
+        document.addEventListener("mousedown", (e) => {
+          window.downs.push(e.target.id || e.target.tagName);
+          if (e.target.id === "px-captcha") timer = setTimeout(() => parent.postMessage("pass", "*"), 1500);
+        });
+        document.addEventListener("mouseup", () => clearTimeout(timer));
+      </script></body>`;
+    const page = await serve(
+      `<!doctype html><body><h1>Listings</h1>
+       <iframe id="px-captcha-modal" src="https://mine.test/modal" style="position:fixed;left:0;top:0;width:800px;height:600px;border:0;z-index:9"></iframe>
+       <script>addEventListener("message", () => document.getElementById("px-captcha-modal").remove());</script></body>`,
+      { "https://mine.test/modal": modal },
+    );
+    const result = await pressAndHold(page, {
+      domains: ["mine.test"],
+      holdMs: 5000,
+      settleMs: 1000,
+    });
+    expect(result).toMatchObject({ solved: true, status: "solved" });
   });
 });
