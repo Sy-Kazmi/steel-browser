@@ -10,7 +10,7 @@ import type { AskVision } from "./vlm.js";
 // with see-through corners) moved by the slider button. Its pictures are drawn here as data URLs.
 const HOLE = 170;
 const TOP = 40;
-const page4 = (type: "slide" | "icon" | "match") => `<!doctype html><body style="margin:20px">
+const page4 = (type: "slide" | "icon" | "tangram") => `<!doctype html><body style="margin:20px">
 <div class="geetest_captcha_ab12cd34 geetest_captcha">
   <div class="geetest_holder_ab12cd34 geetest_holder" style="width:260px;height:50px">
     <div class="geetest_btn_click_ab12cd34 geetest_btn_click" style="width:260px;height:50px;background:#333;color:#fff">Click to verify</div>
@@ -161,9 +161,9 @@ describe.skipIf(!chrome)("GeeTest v4", () => {
   });
 
   it("says which challenge types it does not handle", async () => {
-    const result = await solveGeetestV4(await open(page4("match")), noModel, 2);
+    const result = await solveGeetestV4(await open(page4("tangram")), noModel, 2);
     expect(result).toMatchObject({ solved: false, status: "unsupported" });
-    expect(result.message).toMatch(/match/);
+    expect(result.message).toMatch(/tangram/);
   });
 
   it("is reached through solveCaptcha only on an approved domain", async () => {
