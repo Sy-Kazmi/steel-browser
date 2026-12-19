@@ -1,4 +1,4 @@
-import type { ElementHandle, Page } from "puppeteer-core";
+import type { ElementHandle, Mouse, Page } from "puppeteer-core";
 
 export interface Point {
   x: number;
@@ -57,11 +57,21 @@ export function irregularPath(from: Point, to: Point, rand: Rand = Math.random):
   return stroke(from, to, rand);
 }
 
+/**
+ * Whether Steel moves the mouse like a hand. On by default; set IRREGULAR_MOUSE=false (or 0, off)
+ * to go back to Puppeteer's and the commands API's direct, instant moves. Read on every call, so
+ * it can be changed without reloading the module.
+ */
+export function humanMouseEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const value = env.IRREGULAR_MOUSE?.trim().toLowerCase();
+  return value !== "false" && value !== "0" && value !== "off";
+}
+
 // Puppeteer does not expose where the mouse is, so remember where we left it on each page.
 const lastPosition = new WeakMap<Page, Point>();
 
 /** A starting point a few hundred pixels from the target, for the first move on a page. */
-function startNear(target: Point, rand: Rand): Point {
+export function startNear(target: Point, rand: Rand = Math.random): Point {
   const angle = rand() * Math.PI * 2;
   const radius = 150 + rand() * 250;
   return {
@@ -70,12 +80,78 @@ function startNear(target: Point, rand: Rand): Point {
   };
 }
 
+type RawMouse = Pick<Mouse, "move" | "down" | "up" | "click">;
+const rawMice = new WeakMap<Page, RawMouse>();
+
+/** The page's mouse as Puppeteer built it, without the movement added by installHumanMouse. */
+function rawMouse(page: Page): RawMouse {
+  return rawMice.get(page) ?? page.mouse;
+}
+
 /** Move the mouse through each point in turn, pausing a few milliseconds between them. */
 async function walk(page: Page, path: Point[], rand: Rand): Promise<void> {
+  const mouse = rawMouse(page);
   for (const p of path) {
-    await page.mouse.move(p.x, p.y);
+    await mouse.move(p.x, p.y);
     await sleep(4 + rand() * 10);
   }
+}
+
+/**
+ * Make every mouse move and click on this page human-like, whoever makes it: Puppeteer's
+ * `ElementHandle.click()`, `page.click()` and `page.mouse.*`, and the CAPTCHA solvers built on them.
+ *
+ * - A move along a curved, eased path with a little shake replaces the instant jump, ending
+ *   exactly on the target.
+ * - A click lands within a couple of pixels of the point asked for, pauses before pressing and
+ *   holds the button for a moment.
+ * - While a button is held (a drag, a slider) moves are left exactly as asked, so the path and
+ *   the steps a solver measured stay true. Small moves under 3 px are also left alone.
+ *
+ * Safe to call more than once on the same page. Does nothing when IRREGULAR_MOUSE is off.
+ */
+export function installHumanMouse(page: Page, rand: Rand = Math.random): void {
+  const mouse = page?.mouse;
+  if (!mouse || rawMice.has(page)) return;
+  const raw: RawMouse = {
+    move: mouse.move.bind(mouse),
+    down: mouse.down.bind(mouse),
+    up: mouse.up.bind(mouse),
+    click: mouse.click.bind(mouse),
+  };
+  rawMice.set(page, raw);
+
+  let held = 0; // buttons currently pressed
+  mouse.down = async (options) => {
+    held++;
+    try {
+      await raw.down(options);
+    } catch (error) {
+      held--;
+      throw error;
+    }
+  };
+  mouse.up = async (options) => {
+    held = Math.max(0, held - 1);
+    await raw.up(options);
+  };
+  mouse.move = async (x, y, options) => {
+    const target = { x, y };
+    const from = lastPosition.get(page);
+    lastPosition.set(page, target);
+    if (!humanMouseEnabled() || held > 0 || (from && Math.hypot(x - from.x, y - from.y) < 3)) {
+      return raw.move(x, y, options);
+    }
+    await walk(page, irregularPath(from ?? startNear(target, rand), target, rand), rand);
+  };
+  mouse.click = async (x, y, options) => {
+    if (!humanMouseEnabled()) return raw.click(x, y, options);
+    const tx = x + (rand() - 0.5) * 5;
+    const ty = y + (rand() - 0.5) * 5;
+    await mouse.move(tx, ty);
+    await sleep(40 + rand() * 100);
+    return raw.click(tx, ty, { ...options, delay: options?.delay ?? 30 + rand() * 70 });
+  };
 }
 
 /**
@@ -103,10 +179,11 @@ export async function irregularClick(
 
   await sleep(40 + rand() * 100);
   const clicks = options.clickCount ?? 1;
+  const mouse = rawMouse(page);
   for (let i = 1; i <= clicks; i++) {
-    await page.mouse.down({ clickCount: i });
+    await mouse.down({ clickCount: i });
     await sleep(30 + rand() * 70);
-    await page.mouse.up({ clickCount: i });
+    await mouse.up({ clickCount: i });
     if (i < clicks) await sleep(40 + rand() * 60);
   }
 }
@@ -196,11 +273,12 @@ export async function highlightRandomText(page: Page, rand: Rand = Math.random):
   const from = lastPosition.get(page) ?? startNear(start, rand);
   await walk(page, irregularPath(from, start, rand), rand);
   await sleep(60 + rand() * 120);
-  await page.mouse.down();
+  const mouse = rawMouse(page);
+  await mouse.down();
   await sleep(40 + rand() * 80);
   await walk(page, dragPath(start, end, rand), rand);
   await sleep(30 + rand() * 60);
-  await page.mouse.up();
+  await mouse.up();
   lastPosition.set(page, end);
   await sleep(300 + rand() * 600); // "reading" what was just highlighted
   return true;

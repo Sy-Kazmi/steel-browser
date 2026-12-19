@@ -1,6 +1,12 @@
 import type { Page } from "puppeteer-core";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { highlightRandomText, irregularPath, type Point } from "./mouse.js";
+import {
+  highlightRandomText,
+  humanMouseEnabled,
+  installHumanMouse,
+  irregularPath,
+  type Point,
+} from "./mouse.js";
 
 /** Small seeded generator so each test sees the same "random" numbers every run. */
 function seeded(seed: number) {
@@ -136,5 +142,139 @@ describe("highlightRandomText", () => {
     } as unknown as Page;
     expect(await run(page, 1)).toBe(false);
     expect(calls).toEqual([]);
+  });
+});
+
+describe("humanMouseEnabled", () => {
+  it("is on unless switched off", () => {
+    expect(humanMouseEnabled({})).toBe(true);
+    expect(humanMouseEnabled({ IRREGULAR_MOUSE: "true" })).toBe(true);
+    expect(humanMouseEnabled({ IRREGULAR_MOUSE: "false" })).toBe(false);
+    expect(humanMouseEnabled({ IRREGULAR_MOUSE: " Off " })).toBe(false);
+    expect(humanMouseEnabled({ IRREGULAR_MOUSE: "0" })).toBe(false);
+  });
+});
+
+describe("installHumanMouse", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
+  });
+
+  type Event = ["move", number, number] | ["down"] | ["up"];
+
+  /** A mouse that records events and clicks the way Puppeteer's does: move, press, wait, release. */
+  function fakePage() {
+    const events: Event[] = [];
+    const moveOptions: unknown[] = [];
+    const mouse = {
+      async move(x: number, y: number, options?: unknown) {
+        events.push(["move", x, y]);
+        moveOptions.push(options);
+      },
+      async down() {
+        events.push(["down"]);
+      },
+      async up() {
+        events.push(["up"]);
+      },
+      async click(x: number, y: number, options: { delay?: number } = {}) {
+        await this.move(x, y);
+        await this.down();
+        if (options.delay) await new Promise((r) => setTimeout(r, options.delay));
+        await this.up();
+      },
+    };
+    return { page: { mouse } as unknown as Page, events, moveOptions };
+  }
+
+  async function settle<T>(work: Promise<T>): Promise<T> {
+    await vi.runAllTimersAsync();
+    return work;
+  }
+
+  const moves = (events: Event[]) =>
+    events.filter((e): e is ["move", number, number] => e[0] === "move");
+
+  it("turns a jump into a curved walk that ends exactly on the target", async () => {
+    vi.stubEnv("IRREGULAR_MOUSE", "true");
+    vi.useFakeTimers();
+    const { page, events } = fakePage();
+    installHumanMouse(page, seeded(1));
+    await settle(page.mouse.move(400, 300));
+    const path = moves(events);
+    expect(path.length).toBeGreaterThan(6);
+    expect(path[path.length - 1]).toEqual(["move", 400, 300]);
+  });
+
+  it("leaves a tiny move alone", async () => {
+    vi.stubEnv("IRREGULAR_MOUSE", "true");
+    vi.useFakeTimers();
+    const { page, events } = fakePage();
+    installHumanMouse(page, seeded(1));
+    await settle(page.mouse.move(400, 300));
+    events.length = 0;
+    await settle(page.mouse.move(401, 301));
+    expect(events).toEqual([["move", 401, 301]]);
+  });
+
+  it("clicks near the requested point, pausing before it presses", async () => {
+    vi.stubEnv("IRREGULAR_MOUSE", "true");
+    vi.useFakeTimers();
+    const { page, events } = fakePage();
+    installHumanMouse(page, seeded(2));
+    await settle(page.mouse.click(250, 180));
+
+    expect(events.filter((e) => e[0] === "down")).toHaveLength(1);
+    expect(events.filter((e) => e[0] === "up")).toHaveLength(1);
+    const down = events.findIndex((e) => e[0] === "down");
+    expect(down).toBeGreaterThan(6); // it travelled there first
+    const [, x, y] = events[down - 1] as ["move", number, number];
+    expect(Math.abs(x - 250)).toBeLessThanOrEqual(2.5);
+    expect(Math.abs(y - 180)).toBeLessThanOrEqual(2.5);
+    expect(events[events.length - 1]).toEqual(["up"]);
+  });
+
+  it("leaves a drag exactly as asked while the button is held", async () => {
+    vi.stubEnv("IRREGULAR_MOUSE", "true");
+    vi.useFakeTimers();
+    const { page, events, moveOptions } = fakePage();
+    installHumanMouse(page, seeded(3));
+    await settle(page.mouse.move(100, 100));
+    events.length = 0;
+    moveOptions.length = 0;
+
+    await page.mouse.down();
+    await page.mouse.move(180, 100, { steps: 10 });
+    await page.mouse.move(260, 100, { steps: 10 });
+    await page.mouse.up();
+
+    expect(events).toEqual([["down"], ["move", 180, 100], ["move", 260, 100], ["up"]]);
+    expect(moveOptions).toEqual([{ steps: 10 }, { steps: 10 }]);
+  });
+
+  it("does nothing different when switched off", async () => {
+    vi.stubEnv("IRREGULAR_MOUSE", "false");
+    vi.useFakeTimers();
+    const { page, events } = fakePage();
+    installHumanMouse(page, seeded(4));
+    await settle(page.mouse.move(400, 300));
+    await settle(page.mouse.click(10, 20));
+    expect(events).toEqual([["move", 400, 300], ["move", 10, 20], ["down"], ["up"]]);
+  });
+
+  it("can be installed twice without doubling up", async () => {
+    vi.stubEnv("IRREGULAR_MOUSE", "true");
+    vi.useFakeTimers();
+    const { page, events } = fakePage();
+    installHumanMouse(page, seeded(5));
+    installHumanMouse(page, seeded(5));
+    await settle(page.mouse.click(250, 180));
+    expect(events.filter((e) => e[0] === "down")).toHaveLength(1);
+    expect(events.filter((e) => e[0] === "up")).toHaveLength(1);
+  });
+
+  it("ignores a page that has no mouse", () => {
+    expect(() => installHumanMouse({} as Page)).not.toThrow();
   });
 });

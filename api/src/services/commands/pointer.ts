@@ -1,6 +1,7 @@
 import type { CDPSession } from "puppeteer-core";
 import { axString, normalizeName } from "./ax.js";
 import { dialogHint } from "./dialogs.js";
+import { humanMouseEnabled, irregularPath, startNear } from "../captcha/mouse.js";
 import { CommandError, withEffect } from "./errors.js";
 import type { HeldKey, PressedButton } from "./tabs.js";
 import { CONTROL_ROLES, scanSecrets } from "./snapshot.js";
@@ -525,6 +526,39 @@ async function describe(session: CDPSession, backendNodeId: number): Promise<str
   return `${role}${shown ? ` ${JSON.stringify(shown)}` : ""} (${tag})`;
 }
 
+// Where the pointer last was on each CDP session, so the next move can start from there.
+const lastPointer = new WeakMap<CDPSession, Point>();
+
+/**
+ * Move the pointer onto `point`. Unless IRREGULAR_MOUSE is off this follows a curved, eased path
+ * like a hand, ending exactly on `point`, instead of jumping there in one event. Returns true if a
+ * dialog opened on the way.
+ */
+async function approach(
+  context: InputContext,
+  session: CDPSession,
+  point: Point,
+): Promise<boolean> {
+  const from = lastPointer.get(session);
+  if (!humanMouseEnabled() || (from && Math.hypot(point.x - from.x, point.y - from.y) < 3)) {
+    return input(context, session, { type: "mouseMoved", ...point }, "unknown");
+  }
+  for (const step of irregularPath(from ?? startNear(point), point)) {
+    if (await input(context, session, { type: "mouseMoved", ...step }, "unknown")) {
+      return true;
+    }
+    await context.pause(4 + Math.random() * 10);
+  }
+  return false;
+}
+
+/** A short human-sized wait, such as before pressing a button; nothing when IRREGULAR_MOUSE is off. */
+async function beat(context: InputContext, min: number, spread: number): Promise<void> {
+  if (humanMouseEnabled()) {
+    await context.pause(min + Math.random() * spread);
+  }
+}
+
 export async function click(
   context: InputContext,
   session: CDPSession,
@@ -534,7 +568,7 @@ export async function click(
   button: MouseButton = "left",
 ): Promise<boolean> {
   context.touch();
-  if (await input(context, session, { type: "mouseMoved", ...point }, "unknown")) {
+  if (await approach(context, session, point)) {
     throw dialogBefore("click");
   }
   await confirm().catch((error) => {
@@ -542,6 +576,7 @@ export async function click(
   });
   context.touch();
   for (let count = 1; count <= clickCount; count++) {
+    await beat(context, 40, 100);
     const opened = await input(
       context,
       session,
@@ -551,6 +586,7 @@ export async function click(
     if (opened) {
       return true;
     }
+    await beat(context, 30, 70);
     const released = await input(
       context,
       session,
@@ -570,7 +606,7 @@ export async function hover(
   point: Point,
 ): Promise<boolean> {
   context.touch();
-  return input(context, session, { type: "mouseMoved", ...point }, "unknown");
+  return approach(context, session, point);
 }
 
 export async function drag(
@@ -582,13 +618,15 @@ export async function drag(
   steps = 5,
 ): Promise<boolean> {
   context.touch();
-  if (await input(context, session, { type: "mouseMoved", ...from }, "unknown")) {
+  if (await approach(context, session, from)) {
     throw dialogBefore("drag");
   }
   await confirm().catch((error) => {
     throw withEffect(error, "applied");
   });
   context.touch();
+  await beat(context, 40, 100);
+  // The drag itself stays on its straight, evenly stepped line so it lands where it was asked to.
   const opened = await input(
     context,
     session,
@@ -711,6 +749,7 @@ export async function input(
     context.press({ session, x: params.x, y: params.y, button: params.button });
   }
   context.moved({ x: params.x, y: params.y });
+  lastPointer.set(session, { x: params.x, y: params.y });
   const modifiers = context.modifiers();
   try {
     return await sendOrDialog(

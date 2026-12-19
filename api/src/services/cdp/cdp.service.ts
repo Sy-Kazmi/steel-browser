@@ -24,6 +24,7 @@ import puppeteer, {
 } from "puppeteer-core";
 import { Duplex } from "stream";
 import { env } from "../../env.js";
+import { installHumanMouse } from "../captcha/mouse.js";
 import { isFingerprintReinjectionRace, loadFingerprintScript } from "../../scripts/index.js";
 import { traceable, tracer } from "../../telemetry/tracer.js";
 import { BrowserEventType, BrowserLauncherOptions, EmitEvent } from "../../types/index.js";
@@ -330,6 +331,7 @@ export class CDPService extends EventEmitter {
     if (this.primaryPage.isClosed()) {
       this.primaryPage = await this.browserInstance.newPage();
     }
+    installHumanMouse(this.primaryPage);
     return this.primaryPage;
   }
 
@@ -1751,6 +1753,7 @@ export class CDPService extends EventEmitter {
   }
 
   private applySessionSettings(page: Page): Promise<void> {
+    installHumanMouse(page);
     const existing = this.sessionPageSettings.get(page);
     if (existing) return existing;
     const setup = (async () => {

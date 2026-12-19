@@ -18,8 +18,8 @@ CAPTCHA images are sent to a third-party solving service.
 | AWS WAF CAPTCHA (`aws_waf`: "choose all the ...", "how many ...") | On approved domains | See "AWS WAF and Yandex SmartCaptcha" below. The audio puzzle is `unsupported`. |
 | Yandex SmartCaptcha (`yandex`) | Checkbox anywhere; pictures on approved domains | See "AWS WAF and Yandex SmartCaptcha" below. Sliders are `unsupported`. |
 | Friendly Captcha, ALTCHA (`proof_of_work`) | Yes | Clicks the widget to start it (both wait for a click), then waits up to two minutes for the browser's calculation. If ALTCHA asks for a code from an image, the model reads it, types it and presses Verify. |
-| Press and hold (`press_and_hold`, HUMAN / PerimeterX) | On approved domains | Presses the button once with a still pointer and holds it until the check closes (at most 12 s). The hold is not made to look like a hand and nothing hides that the browser is automated, so HUMAN decides; expect `failed` on most real sites. Do not retry a `failed` hold: ask the site owner for allowlisting. |
-| Cloudflare Turnstile (`turnstile`) | Tick box only | Waits for the widget, and if it asks "Verify you are human" presses the box once and waits for Cloudflare's token. Nothing hides that the browser is automated, so Cloudflare decides: it passes with Cloudflare's test keys and on sites that let the browser in, and returns `failed` where Cloudflare says no. Do not retry a `failed` Turnstile. |
+| Press and hold (`press_and_hold`, HUMAN / PerimeterX) | On approved domains | Presses the button once with a still pointer and holds it until the check closes (at most 12 s). The pointer travels to the button like a hand (see Mouse movement), but the hold itself is a still press and nothing else hides that the browser is automated, so HUMAN decides; expect `failed` on most real sites. Do not retry a `failed` hold: ask the site owner for allowlisting. |
+| Cloudflare Turnstile (`turnstile`) | Tick box only | Waits for the widget, and if it asks "Verify you are human" presses the box once and waits for Cloudflare's token. The pointer travels to the box like a hand (see Mouse movement), but nothing else hides that the browser is automated, so Cloudflare decides: it passes with Cloudflare's test keys and on sites that let the browser in, and returns `failed` where Cloudflare says no. Do not retry a `failed` Turnstile. |
 | reCAPTCHA v3 and invisible (`recaptcha_invisible`) | No | These score the browser and its behaviour; there is no picture for a model to answer. If an invisible reCAPTCHA opens a picture challenge, call solve again and it is handled as v2. |
 
 Expect partial success on reCAPTCHA grids: it depends on the model, and Google often
@@ -168,8 +168,8 @@ frame, sent to the server, and the transcript (lower case, no punctuation) typed
 box before Verify. Google often wants two or three correct answers in a row ("Multiple correct
 solutions required"); each new recording counts as a round, up to `maxRounds`. If nothing was
 heard, the reload button asks for another recording. `solved` comes from the checkbox's tick, which
-comes with the `g-recaptcha-response` token. Clicks are plain and straight, whatever
-`CAPTCHA_IRREGULAR_MOUSE` says.
+comes with the `g-recaptcha-response` token. Its clicks follow
+the mouse setting (see Mouse movement).
 
 Google often refuses the audio challenge to browsers it does not trust ("Your computer or
 network may be sending automated queries", "Try again later"). The solver then stops at once and
@@ -178,13 +178,25 @@ that browser or IP has to wait.
 
 ## Mouse movement
 
-By default the solver clicks the way Puppeteer does: the pointer jumps straight to the middle
-of the element. Set `CAPTCHA_IRREGULAR_MOUSE=true` in `.env` and it instead moves along a curved,
-uneven path (eased speed, a little shake, an occasional small overshoot) to a random spot inside
-the element, pauses, then presses. It applies to every click the reCAPTCHA and text-CAPTCHA
-solvers make: the checkbox, picture tiles, the Verify button and the text answer box. It does not change what
-the solver can solve, only how the pointer travels. Rebuild with `docker compose up -d --build api`
-after changing it.
+All automated mouse movement on Steel is human-like by default. A move travels a curved path
+with eased speed, a little shake and, on long moves, an occasional small overshoot, and ends
+exactly on its target. A click lands within a couple of pixels of the point asked for, waits a
+moment before pressing and holds the button briefly. This covers:
+
+- every CAPTCHA solver (checkboxes, picture tiles, buttons, the press-and-hold approach, the
+  slider handle and its approach, the text answer box), whether it clicks an element or a point;
+- the commands API's `click`, `hover` and `drag` (the pointer walks to the element first and
+  pauses before pressing).
+
+Two things are deliberately left exact. A drag or slider move made while a button is held keeps
+its straight, evenly stepped path, because the solvers measure how the piece follows the pointer.
+And the live view relays a person's own mouse, which needs no help.
+
+Set `IRREGULAR_MOUSE=false` in `.env` for direct, instant moves (what Puppeteer and the commands
+API did before); rebuild with `docker compose up -d --build api` after changing it. The solver
+itself does nothing else to disguise the browser. It does not change what the solvers can solve,
+only how the pointer travels. A script that connects its own Puppeteer or Playwright client to the
+CDP port drives the mouse itself, so this does not apply to it.
 
 ### Random text highlight
 
@@ -196,8 +208,8 @@ itself or text with selection turned off, and does nothing if the page has no su
 once per solve, before any challenge is open: reCAPTCHA closes an open image challenge when you
 click outside it, so it never runs between rounds.
 
-Both flags apply only to the reCAPTCHA and text-CAPTCHA solvers. The generic puzzle solver below
-moves the mouse directly and ignores them.
+The text highlight applies only to the reCAPTCHA and text-CAPTCHA solvers; the other solvers
+do not do it.
 
 ## Generic puzzle solver
 
@@ -212,7 +224,8 @@ the piece's outline (the model is asked only if nothing matches).
 - `solved` means the puzzle closed, issued a token or the page said so. If only the model thinks it is solved,
   the result is `filled`.
 - It needs a model that gives coordinates from 0 to 1000, such as Qwen3-VL. Qwen2.5-VL does not.
-- Mouse movement is plain and direct. It does not disguise the browser or imitate a person.
+- Mouse movement is human-like by default (see Mouse movement), except for drags, which stay
+  exact. Nothing else about the browser is disguised.
 - It never clicks a link, even when the model points at one, and parts of the page that link to
   other sites (articles or adverts about CAPTCHAs) are not taken for a puzzle. If a start click still
   leaves the page, it goes back once and tries again.

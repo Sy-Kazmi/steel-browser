@@ -1,5 +1,5 @@
 import type { ElementHandle, Frame, Page } from "puppeteer-core";
-import { highlightRandomText, irregularClick } from "./mouse.js";
+import { highlightRandomText, humanMouseEnabled, irregularClick } from "./mouse.js";
 import {
   capture,
   findPuzzle,
@@ -69,15 +69,12 @@ const debug = process.env.CAPTCHA_DEBUG === "true" || process.env.CAPTCHA_DEBUG 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const jitter = (min: number, max: number) => sleep(min + Math.random() * (max - min));
 
-const irregularMouse =
-  process.env.CAPTCHA_IRREGULAR_MOUSE === "true" || process.env.CAPTCHA_IRREGULAR_MOUSE === "1";
-
 /**
- * Click an element. With CAPTCHA_IRREGULAR_MOUSE on, the mouse travels a curved, uneven path to a
+ * Click an element. Unless IRREGULAR_MOUSE is off, the mouse travels a curved, uneven path to a
  * random spot in the element; otherwise Puppeteer jumps straight to its centre.
  */
 const clickEl = (page: Page, el: ElementHandle<Element>, options?: { clickCount?: number }) =>
-  irregularMouse ? irregularClick(page, el, options) : el.click(options);
+  humanMouseEnabled() ? irregularClick(page, el, options) : el.click(options);
 
 const randomTextHighlight =
   process.env.RANDOM_TEXT_HIGHLIGHT === "true" || process.env.RANDOM_TEXT_HIGHLIGHT === "1";
